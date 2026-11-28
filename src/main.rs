@@ -1,3 +1,4 @@
+mod keys;
 mod settings;
 
 use bevy::prelude::*;
@@ -250,6 +251,7 @@ impl Tree {
                         .wrap_mode(egui::TextWrapMode::Extend),
                 )
                 .on_hover_text(file.path.to_string_lossy());
+            keys::reveal_if_requested(&response, *selected == Some(*index));
             if response.clicked() {
                 *selected = Some(*index);
             }
@@ -304,6 +306,10 @@ struct Viewer {
     sidebar_resize: Option<f32>,
     scroll_offsets: HashMap<(egui::Id, bool, bool), f32>,
     pending_scroll: Option<((egui::Id, bool, bool), f32)>,
+    show_shortcuts: bool,
+    change_jump: Option<bool>,
+    change_cursor: Option<((egui::Id, bool, bool), usize)>,
+    advance_to: Option<FileKey>,
 }
 impl Viewer {
     fn start(options: cli::Options, settings: Settings) -> Self {
@@ -430,6 +436,10 @@ impl Viewer {
             sidebar_resize: None,
             scroll_offsets: HashMap::new(),
             pending_scroll: None,
+            show_shortcuts: false,
+            change_jump: None,
+            change_cursor: None,
+            advance_to: None,
         }
     }
     fn reload(&mut self, source: Option<String>, select_tip: bool) {
@@ -450,6 +460,8 @@ impl Viewer {
         self.requested.clear();
         self.scroll_offsets.clear();
         self.pending_scroll = None;
+        self.change_cursor = None;
+        self.advance_to = None;
         self.error = None;
         self.staging_error = None;
         self.history_error = None;
@@ -487,6 +499,9 @@ impl Viewer {
         if files.is_empty() || files.iter().any(|file| file.status == "U") {
             return;
         }
+        let advance_to = self
+            .selected
+            .and_then(|selected| keys::advance_target(comparison, selected, indices));
         if let Some(selected) = self.selected.and_then(|index| comparison.files.get(index)) {
             if let Some(position) = files
                 .iter()
@@ -506,7 +521,10 @@ impl Viewer {
             comparison.repo.clone(),
             files,
         )) {
-            Ok(()) => self.staging_pending = true,
+            Ok(()) => {
+                self.staging_pending = true;
+                self.advance_to = advance_to;
+            }
             Err(_) => self.staging_error = Some("Repository worker is unavailable".into()),
         }
     }
@@ -566,6 +584,7 @@ impl Viewer {
         self.refresh_pending = false;
         self.follow_file = None;
         self.next_refresh = Instant::now() + Duration::from_secs(1);
+        let advance_to = self.advance_to.take();
         if selected != self.selected_key() {
             return;
         }
@@ -638,6 +657,16 @@ impl Viewer {
                 self.pending_scroll = Some((key, offset));
             }
         }
+        // After staging, step to the next file of the section it left.
+        if let Some(index) =
+            advance_to.and_then(|key| c.files.iter().position(|file| file_key(file) == key))
+        {
+            self.selected = Some(index);
+            self.pending_scroll = None;
+        }
+        if self.selected.is_none() {
+            self.selected = keys::file_order(&c).first().copied();
+        }
         self.comparison = Some(c);
     }
 
@@ -669,7 +698,10 @@ impl Viewer {
                             self.follow_file = Some((file.path, !file.staged));
                             self.start_refresh(Instant::now());
                         }
-                        Err(error) => self.staging_error = Some(error),
+                        Err(error) => {
+                            self.advance_to = None;
+                            self.staging_error = Some(error);
+                        }
                     }
                 }
             }
@@ -690,7 +722,7 @@ impl Viewer {
                         }
                         self.tree = Tree::new(&c, false);
                         self.staged_tree = Tree::new(&c, true);
-                        self.selected = (!c.files.is_empty()).then_some(0);
+                        self.selected = keys::file_order(&c).first().copied();
                         self.settings.last_repo = Some(c.repo.clone());
                         self.comparison = Some(c);
                     }
@@ -1382,30 +1414,7 @@ fn draw(
             }
         }
     }
-    let zoom_shortcut = ctx.input(|input| {
-        if !input.modifiers.ctrl {
-            return None;
-        }
-        if input.key_pressed(egui::Key::Plus) {
-            Some(true)
-        } else if input.key_pressed(egui::Key::Minus) {
-            Some(false)
-        } else {
-            None
-        }
-    });
-    if let Some(zoom_in) = zoom_shortcut {
-        let scroll_key = viewer.selected.and_then(|index| {
-            viewer.comparison.as_ref().map(|c| {
-                (
-                    file_id(c, index),
-                    viewer.settings.split,
-                    viewer.settings.full,
-                )
-            })
-        });
-        adjust_code_zoom(&mut viewer, zoom_in, scroll_key);
-    }
+    keys::handle_shortcuts(ctx, &mut viewer);
     ctx.set_visuals(viewer_visuals(viewer.settings.light_mode));
     ctx.style_mut(|style| style.spacing.scroll = scrollbar_style(false));
     let backdrop = if viewer.settings.light_mode {
@@ -1785,6 +1794,17 @@ fn draw(
         if restore_offset.is_some() {
             viewer.pending_scroll = None;
         }
+        let pitch = row_height + ui.spacing().item_spacing.y;
+        let viewport = ui.available_height();
+        let restore_offset = keys::take_change_jump(
+            &mut viewer,
+            scroll_key,
+            rows,
+            &prepared.diff,
+            pitch,
+            viewport,
+        )
+        .or(restore_offset);
         let scroll = scroll
             .id_salt(scroll_key)
             .auto_shrink([false, false])
@@ -1852,6 +1872,8 @@ fn draw(
             .insert(scroll_key, output.state.offset.y);
     });
     viewer.pending_scroll = None;
+    viewer.change_jump = None;
+    keys::shortcuts_window(ctx, &mut viewer.show_shortcuts);
     store.save_changes(&viewer.settings);
     Ok(())
 }
@@ -1907,6 +1929,11 @@ fn adjust_code_zoom(
     } else {
         (old_zoom - 0.1).max(0.5)
     };
+    set_code_zoom(viewer, new_zoom, scroll_key);
+}
+
+fn set_code_zoom(viewer: &mut Viewer, new_zoom: f32, scroll_key: Option<(egui::Id, bool, bool)>) {
+    let old_zoom = viewer.settings.code_zoom;
     if (new_zoom - old_zoom).abs() < f32::EPSILON {
         return;
     }
@@ -2936,5 +2963,64 @@ mod refresh_tests {
         );
         assert_eq!(viewer.selected_key(), Some(("file".into(), true)));
         assert_eq!(viewer.pending_scroll.unwrap().1, 75.0);
+    }
+
+    #[test]
+    fn staging_advances_to_the_next_file_in_the_same_section() {
+        let repo = Repo::new();
+        for name in ["a", "b", "c"] {
+            repo.write(name, "base");
+        }
+        repo.commit();
+        for name in ["a", "b", "c"] {
+            repo.write(name, "changed");
+        }
+        let initial = repo.request(None);
+        let (mut viewer, requests) = viewer(initial.comparison.clone());
+        viewer.selected = find_file(&initial.comparison, &("b".into(), false));
+        for expected in ["c", "a"] {
+            viewer.toggle_staging(&[viewer.selected.unwrap()]);
+            let Request::ToggleStaging(generation, path, files) = requests.try_recv().unwrap()
+            else {
+                panic!("expected staging request");
+            };
+            git::toggle_staging_files(&path, &files).unwrap();
+            viewer.accept(Event::Staging(generation, files[0].clone(), Ok(())));
+            let Request::Refresh(request) = requests.try_recv().unwrap() else {
+                panic!("expected background refresh");
+            };
+            let result = refresh(&request).unwrap();
+            viewer.accept(Event::Refreshed(generation, request.selected, Ok(result)));
+            assert_eq!(viewer.selected_key(), Some((expected.into(), false)));
+        }
+        // The last unstaged file falls back to following it into Staged.
+        viewer.toggle_staging(&[viewer.selected.unwrap()]);
+        let Request::ToggleStaging(generation, path, files) = requests.try_recv().unwrap() else {
+            panic!("expected staging request");
+        };
+        git::toggle_staging_files(&path, &files).unwrap();
+        viewer.accept(Event::Staging(generation, files[0].clone(), Ok(())));
+        let Request::Refresh(request) = requests.try_recv().unwrap() else {
+            panic!("expected background refresh");
+        };
+        let result = refresh(&request).unwrap();
+        viewer.accept(Event::Refreshed(generation, request.selected, Ok(result)));
+        assert_eq!(viewer.selected_key(), Some(("a".into(), true)));
+    }
+
+    #[test]
+    fn loading_a_comparison_selects_the_first_file_in_sidebar_order() {
+        let repo = Repo::new();
+        repo.write("z", "base");
+        fs::create_dir_all(repo.0.join("dir")).unwrap();
+        repo.write("dir/file", "base");
+        repo.commit();
+        repo.write("z", "changed");
+        repo.write("dir/file", "changed");
+        let c = repo.request(None).comparison;
+        let (mut viewer, _) = viewer(c.clone());
+        viewer.selected = None;
+        viewer.accept(Event::Comparison(0, git::Target::Worktree, Ok(c)));
+        assert_eq!(viewer.selected_key(), Some(("dir/file".into(), false)));
     }
 }
