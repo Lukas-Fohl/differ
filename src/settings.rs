@@ -15,6 +15,8 @@ pub struct Settings {
     pub code_zoom: f32,
     pub sidebar_width: f32,
     pub last_repo: Option<PathBuf>,
+    /// Show changed files as a flat list of full paths instead of a folder tree.
+    pub flat_list: bool,
 }
 
 impl Default for Settings {
@@ -26,6 +28,7 @@ impl Default for Settings {
             code_zoom: 1.0,
             sidebar_width: 244.0,
             last_repo: None,
+            flat_list: false,
         }
     }
 }
@@ -77,6 +80,7 @@ impl Settings {
                 "full" => settings.full = value.parse().unwrap_or(settings.full),
                 "light" => settings.light_mode = value.parse().unwrap_or(settings.light_mode),
                 "zoom" => settings.code_zoom = bounded(value, settings.code_zoom, 0.5, 2.0),
+                "flat_list" => settings.flat_list = value.parse().unwrap_or(settings.flat_list),
                 "sidebar_width" => {
                     settings.sidebar_width =
                         bounded(value, settings.sidebar_width, SIDEBAR_MIN, SIDEBAR_MAX)
@@ -108,8 +112,13 @@ impl Settings {
         let result = (|| {
             write!(
                 output,
-                "differ-settings-v1\nsplit={}\nfull={}\nlight={}\nzoom={}\nsidebar_width={}\n\n",
-                self.split, self.full, self.light_mode, self.code_zoom, self.sidebar_width
+                "differ-settings-v1\nsplit={}\nfull={}\nlight={}\nzoom={}\nsidebar_width={}\nflat_list={}\n\n",
+                self.split,
+                self.full,
+                self.light_mode,
+                self.code_zoom,
+                self.sidebar_width,
+                self.flat_list
             )?;
             if let Some(repo) = &self.last_repo {
                 #[cfg(unix)]
@@ -155,6 +164,7 @@ mod tests {
             code_zoom: 1.3,
             sidebar_width: 300.0,
             last_repo: Some(directory.join("project with spaces")),
+            flat_list: true,
         };
         settings.save(&file).unwrap();
         assert_eq!(Settings::load(&file).unwrap(), settings);
@@ -174,6 +184,12 @@ mod tests {
         assert_eq!(settings.code_zoom, 1.0);
         assert_eq!(settings.sidebar_width, SIDEBAR_MIN);
         assert_eq!(settings.last_repo, None);
+        assert!(!settings.flat_list);
         assert_eq!(Settings::decode(b"truncated"), Settings::default());
+        // Files written before the flat-list option keep the tree layout.
+        let old = Settings::decode(b"differ-settings-v1\nsplit=true\nsidebar_width=300\n\n/repo");
+        assert!(!old.flat_list);
+        assert_eq!(old.sidebar_width, 300.0);
+        assert!(Settings::decode(b"differ-settings-v1\nflat_list=true\n\n").flat_list);
     }
 }
