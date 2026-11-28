@@ -7,11 +7,48 @@ use std::{
 pub const SIDEBAR_MIN: f32 = 140.0;
 pub const SIDEBAR_MAX: f32 = 600.0;
 
+/// Colour theme choice. `System` follows the operating system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    /// Whether the light palette applies, given the OS preference if known.
+    pub fn is_light(self, system_light: Option<bool>) -> bool {
+        match self {
+            Self::System => system_light.unwrap_or(false),
+            Self::Light => true,
+            Self::Dark => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub split: bool,
     pub full: bool,
-    pub light_mode: bool,
+    pub theme: Theme,
     pub code_zoom: f32,
     pub sidebar_width: f32,
     pub last_repo: Option<PathBuf>,
@@ -22,7 +59,7 @@ impl Default for Settings {
         Self {
             split: false,
             full: false,
-            light_mode: false,
+            theme: Theme::System,
             code_zoom: 1.0,
             sidebar_width: 244.0,
             last_repo: None,
@@ -71,11 +108,23 @@ impl Settings {
         if lines.next() != Some("differ-settings-v1") {
             return settings;
         }
+        let mut explicit_theme = false;
         for (key, value) in lines.filter_map(|line| line.split_once('=')) {
             match key {
                 "split" => settings.split = value.parse().unwrap_or(settings.split),
                 "full" => settings.full = value.parse().unwrap_or(settings.full),
-                "light" => settings.light_mode = value.parse().unwrap_or(settings.light_mode),
+                // Files written before the theme setting only stored `light`.
+                "light" if !explicit_theme => {
+                    if let Ok(light) = value.parse::<bool>() {
+                        settings.theme = if light { Theme::Light } else { Theme::Dark };
+                    }
+                }
+                "theme" => {
+                    if let Some(theme) = Theme::parse(value) {
+                        settings.theme = theme;
+                        explicit_theme = true;
+                    }
+                }
                 "zoom" => settings.code_zoom = bounded(value, settings.code_zoom, 0.5, 2.0),
                 "sidebar_width" => {
                     settings.sidebar_width =
@@ -108,8 +157,13 @@ impl Settings {
         let result = (|| {
             write!(
                 output,
-                "differ-settings-v1\nsplit={}\nfull={}\nlight={}\nzoom={}\nsidebar_width={}\n\n",
-                self.split, self.full, self.light_mode, self.code_zoom, self.sidebar_width
+                "differ-settings-v1\nsplit={}\nfull={}\ntheme={}\nlight={}\nzoom={}\nsidebar_width={}\n\n",
+                self.split,
+                self.full,
+                self.theme.name(),
+                self.theme == Theme::Light,
+                self.code_zoom,
+                self.sidebar_width
             )?;
             if let Some(repo) = &self.last_repo {
                 #[cfg(unix)]
@@ -151,7 +205,7 @@ mod tests {
         let mut settings = Settings {
             split: true,
             full: true,
-            light_mode: true,
+            theme: Theme::Light,
             code_zoom: 1.3,
             sidebar_width: 300.0,
             last_repo: Some(directory.join("project with spaces")),
@@ -161,6 +215,11 @@ mod tests {
         settings.last_repo = None;
         settings.save(&file).unwrap();
         assert_eq!(Settings::load(&file).unwrap(), settings);
+        for theme in [Theme::System, Theme::Dark] {
+            settings.theme = theme;
+            settings.save(&file).unwrap();
+            assert_eq!(Settings::load(&file).unwrap(), settings);
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -170,10 +229,34 @@ mod tests {
             b"differ-settings-v1\nsplit=true\nlight=garbage\nzoom=NaN\nsidebar_width=10\n\nrelative",
         );
         assert!(settings.split);
-        assert!(!settings.light_mode);
+        assert_eq!(settings.theme, Theme::System);
         assert_eq!(settings.code_zoom, 1.0);
         assert_eq!(settings.sidebar_width, SIDEBAR_MIN);
         assert_eq!(settings.last_repo, None);
         assert_eq!(Settings::decode(b"truncated"), Settings::default());
+    }
+
+    #[test]
+    fn legacy_light_setting_maps_to_an_explicit_theme() {
+        let decode = |text: &str| Settings::decode(text.as_bytes()).theme;
+        assert_eq!(decode("differ-settings-v1\nlight=true\n\n"), Theme::Light);
+        assert_eq!(decode("differ-settings-v1\nlight=false\n\n"), Theme::Dark);
+        assert_eq!(decode("differ-settings-v1\nsplit=true\n\n"), Theme::System);
+        // The newer key wins regardless of order; unknown values are ignored.
+        assert_eq!(
+            decode("differ-settings-v1\ntheme=system\nlight=true\n\n"),
+            Theme::System
+        );
+        assert_eq!(
+            decode("differ-settings-v1\nlight=true\ntheme=dark\n\n"),
+            Theme::Dark
+        );
+        assert_eq!(
+            decode("differ-settings-v1\nlight=true\ntheme=sepia\n\n"),
+            Theme::Light
+        );
+        assert!(!Theme::System.is_light(None));
+        assert!(Theme::System.is_light(Some(true)));
+        assert!(!Theme::Dark.is_light(Some(true)));
     }
 }

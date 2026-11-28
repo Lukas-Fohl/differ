@@ -1,12 +1,13 @@
 mod settings;
+mod toast;
 
 use bevy::prelude::*;
 use bevy::winit::WinitSettings;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use differ::{
-    cli,
+    actions, cli,
     git::{self, Comparison, FileDiff, LineKind},
-    view,
+    labels, overview, patch, view,
 };
 use settings::Settings;
 use std::{
@@ -304,6 +305,9 @@ struct Viewer {
     sidebar_resize: Option<f32>,
     scroll_offsets: HashMap<(egui::Id, bool, bool), f32>,
     pending_scroll: Option<((egui::Id, bool, bool), f32)>,
+    toasts: toast::Toasts,
+    /// OS theme reported by the window system (`Some(true)` = light).
+    system_light: Option<bool>,
 }
 impl Viewer {
     fn start(options: cli::Options, settings: Settings) -> Self {
@@ -430,7 +434,56 @@ impl Viewer {
             sidebar_resize: None,
             scroll_offsets: HashMap::new(),
             pending_scroll: None,
+            toasts: toast::Toasts::default(),
+            system_light: None,
         }
+    }
+
+    /// Whether the light palette is active, resolving `Theme::System`.
+    fn is_light(&self, ctx: &egui::Context) -> bool {
+        let system = ctx
+            .system_theme()
+            .map(|theme| theme == egui::Theme::Light)
+            .or(self.system_light);
+        self.settings.theme.is_light(system)
+    }
+
+    /// Reload immediately, keeping the current view when one is loaded.
+    fn reload_now(&mut self) {
+        if self.comparison.is_some() {
+            self.refs = None;
+            self.start_refresh(Instant::now());
+        } else {
+            let source = self.history_source.clone();
+            self.reload(source, false);
+        }
+    }
+
+    /// Plain-language description of the current comparison.
+    fn comparison_line(&self) -> Option<String> {
+        let c = self.comparison.as_ref()?;
+        let history = self.history.as_ref();
+        let current_branch = history.and_then(|h| h.branches.current.as_deref());
+        // The loaded history starts at HEAD only when it follows the checkout.
+        let head = history
+            .filter(|h| {
+                h.source == "HEAD"
+                    || current_branch.is_some_and(|b| h.source == format!("refs/heads/{b}"))
+            })
+            .and_then(|h| h.commits.first())
+            .map(|commit| commit.id.as_str());
+        let subject = history
+            .and_then(|h| h.commits.iter().find(|commit| commit.id == c.new))
+            .map(|commit| commit.subject.as_str());
+        Some(labels::comparison_line(
+            &self.target,
+            c,
+            labels::RevisionInfo {
+                current_branch,
+                head,
+                subject,
+            },
+        ))
     }
     fn reload(&mut self, source: Option<String>, select_tip: bool) {
         self.generation += 1;
@@ -913,8 +966,27 @@ fn main() {
         .add_systems(Startup, |mut commands: Commands| {
             commands.spawn(Camera2d);
         })
+        .add_systems(Update, track_system_theme)
         .add_systems(EguiPrimaryContextPass, draw)
         .run();
+}
+
+/// Record the OS light/dark preference for `Theme::System`; bevy_egui does
+/// not forward it to egui.
+fn track_system_theme(
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut changes: bevy::ecs::message::MessageReader<bevy::window::WindowThemeChanged>,
+    mut viewer: NonSendMut<Viewer>,
+) {
+    let light = |theme: bevy::window::WindowTheme| theme == bevy::window::WindowTheme::Light;
+    if let Some(change) = changes.read().last() {
+        viewer.system_light = Some(light(change.theme));
+    } else if viewer.system_light.is_none() {
+        // The window's initial theme is filled in from the OS when it is created.
+        if let Some(theme) = windows.single().ok().and_then(|window| window.window_theme) {
+            viewer.system_light = Some(light(theme));
+        }
+    }
 }
 
 fn home_directory() -> std::path::PathBuf {
@@ -1080,13 +1152,7 @@ fn project_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
             });
             ui.separator();
             if ui.button("Reload").clicked() {
-                if viewer.comparison.is_some() {
-                    viewer.refs = None;
-                    viewer.start_refresh(Instant::now());
-                } else {
-                    let source = viewer.history_source.clone();
-                    viewer.reload(source, false);
-                }
+                viewer.reload_now();
                 ui.close();
             }
         });
@@ -1105,44 +1171,295 @@ fn view_controls(ui: &mut egui::Ui, viewer: &mut Viewer) {
     });
 }
 
-fn workspace_footer(ui: &mut egui::Ui, viewer: &mut Viewer) {
+fn header_chip(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(ui.visuals().widgets.hovered.bg_fill)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).small().color(color))
+        })
+        .inner
+}
+
+/// One wrapping row: path, status, change counts, then the view toggles,
+/// actions and staging button pushed to the right edge.
+fn diff_header(
+    ui: &mut egui::Ui,
+    viewer: &mut Viewer,
+    c: &Comparison,
+    index: usize,
+    result: Option<&Result<Arc<Prepared>, String>>,
+) {
+    let file = &c.files[index];
+    let full_path = file.path.to_string_lossy();
+    let name = file
+        .path
+        .file_name()
+        .unwrap_or(file.path.as_os_str())
+        .to_string_lossy();
+    let prepared = result.and_then(|result| result.as_ref().ok());
+    let trailing_id = ui.id().with("diff_header_trailing");
     ui.horizontal_wrapped(|ui| {
-        ui.weak("Code zoom");
-        let scroll_key = viewer.selected.and_then(|index| {
-            viewer.comparison.as_ref().map(|c| {
-                (
-                    file_id(c, index),
-                    viewer.settings.split,
-                    viewer.settings.full,
-                )
-            })
-        });
-        if ui
-            .add_enabled(viewer.settings.code_zoom > 0.5, egui::Button::new("−"))
-            .on_hover_text("Zoom out (Ctrl+-)")
-            .clicked()
-        {
-            adjust_code_zoom(viewer, false, scroll_key);
+        let dark = ui.visuals().dark_mode;
+        let weak = ui.visuals().weak_text_color();
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if let Some(parent) = file.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ui.label(egui::RichText::new(format!("{}/", parent.to_string_lossy())).weak())
+                .on_hover_text(full_path.as_ref());
         }
-        ui.label(format!("{:.0}%", viewer.settings.code_zoom * 100.0));
+        ui.label(egui::RichText::new(name.as_ref()).strong())
+            .on_hover_text(full_path.as_ref());
+        if c.working_tree {
+            header_chip(ui, if file.staged { "Staged" } else { "Unstaged" }, weak).on_hover_text(
+                if file.staged {
+                    "HEAD to index"
+                } else {
+                    "Index to working tree"
+                },
+            );
+        }
+        if let Some(text) = labels::status_chip(file) {
+            let status = if file.untracked {
+                'A'
+            } else {
+                file.status.chars().next().unwrap_or('M')
+            };
+            header_chip(ui, &text, status_color(status, dark));
+        }
+        if let Some(prepared) = prepared {
+            let (added, removed) = patch::change_counts(&prepared.diff.rows);
+            if added + removed > 0 {
+                ui.label(egui::RichText::new(format!("+{added}")).color(status_color('A', dark)));
+                ui.label(egui::RichText::new(format!("−{removed}")).color(status_color('D', dark)))
+                    .on_hover_text(format!("{added} added, {removed} removed lines"));
+            }
+        }
+        let space = trailing_space(ui, trailing_id);
+        if space > 0.0 {
+            ui.add_space(space);
+        }
+        let mut trailing = ui.scope(|ui| view_controls(ui, viewer)).response.rect;
+        trailing |= actions_menu(ui, viewer, c, index, prepared).rect;
+        if c.working_tree {
+            let unavailable = if file.status == "U" {
+                Some("Resolve merge conflicts first")
+            } else if viewer.staging_in_progress() {
+                Some("Updating staging area…")
+            } else if viewer.refresh_error.is_some() {
+                Some("Reload the repository before staging")
+            } else {
+                None
+            };
+            let label = if file.staged {
+                "Unstage file"
+            } else {
+                "Stage file"
+            };
+            let button = ui.add_enabled(
+                unavailable.is_none(),
+                egui::Button::new(label).fill(ui.visuals().selection.bg_fill),
+            );
+            trailing |= button.rect;
+            if button
+                .on_disabled_hover_text(unavailable.unwrap_or_default())
+                .clicked()
+            {
+                viewer.toggle_staging(&[index]);
+            }
+        }
+        remember_trailing_width(ui, trailing_id, trailing);
+    });
+}
+
+/// Copy and open actions for the selected file.
+fn actions_menu(
+    ui: &mut egui::Ui,
+    viewer: &mut Viewer,
+    c: &Comparison,
+    index: usize,
+    prepared: Option<&Arc<Prepared>>,
+) -> egui::Response {
+    let file = &c.files[index];
+    let prepared = prepared.filter(|prepared| !prepared.diff.rows.is_empty());
+    ui.menu_button("Actions", |ui| {
         if ui
-            .add_enabled(viewer.settings.code_zoom < 2.0, egui::Button::new("+"))
-            .on_hover_text("Zoom in (Ctrl++)")
+            .button("Copy path")
+            .on_hover_text("Ctrl+Shift+C")
             .clicked()
         {
-            adjust_code_zoom(viewer, true, scroll_key);
+            ui.ctx().copy_text(file.path.to_string_lossy().into_owned());
+            viewer.toasts.info("Copied path");
+            ui.close();
+        }
+        for (label, right, done) in [
+            ("Copy old file", false, "Copied old file"),
+            ("Copy new file", true, "Copied new file"),
+        ] {
+            let button = ui.add_enabled(prepared.is_some(), egui::Button::new(label));
+            if let Some(prepared) = prepared.filter(|_| button.clicked()) {
+                ui.ctx()
+                    .copy_text(view::file_text(&prepared.diff.rows, right));
+                viewer.toasts.info(done);
+                ui.close();
+            }
         }
         ui.separator();
-        let theme = if viewer.settings.light_mode {
-            "Dark theme"
-        } else {
-            "Light theme"
-        };
-        if ui.button(theme).clicked() {
-            viewer.settings.light_mode = !viewer.settings.light_mode;
+        if ui
+            .button("Copy as patch")
+            .on_hover_text("Copy this file's unified diff")
+            .clicked()
+        {
+            match git::file_patch(c, index) {
+                Ok(text) if text.is_empty() => viewer.toasts.info("No changes to copy"),
+                Ok(text) => {
+                    ui.ctx().copy_text(text);
+                    viewer.toasts.info("Copied patch");
+                }
+                Err(error) => viewer
+                    .toasts
+                    .error(format!("Could not copy patch: {error}")),
+            }
+            ui.close();
+        }
+        let hunks = prepared
+            .map(|prepared| patch::hunks(&prepared.diff.rows, 3))
+            .unwrap_or_default();
+        let hunk_button = ui
+            .add_enabled(!hunks.is_empty(), egui::Button::new("Copy hunk"))
+            .on_hover_text("Copy the change block at the top of the view as a patch")
+            .on_disabled_hover_text("No changed lines in this file");
+        if let Some(prepared) = prepared.filter(|_| hunk_button.clicked()) {
+            let split = viewer.settings.split;
+            let full = viewer.settings.full;
+            let rows = &prepared.layouts[usize::from(split) + 2 * usize::from(full)];
+            let offset = viewer
+                .scroll_offsets
+                .get(&(file_id(c, index), split, full))
+                .copied()
+                .unwrap_or(0.0);
+            let pitch = CODE_ROW_HEIGHT * viewer.settings.code_zoom + ui.spacing().item_spacing.y;
+            let line = overview::top_line(rows, offset, pitch).unwrap_or(0);
+            if let Some(hunk) = patch::hunk_at(&hunks, line) {
+                ui.ctx()
+                    .copy_text(patch::hunk_patch(file, &prepared.diff.rows, hunk));
+                viewer.toasts.info("Copied hunk");
+            }
+            ui.close();
+        }
+        ui.separator();
+        let path = c.repo.join(&file.path);
+        let exists = std::fs::symlink_metadata(&path).is_ok();
+        let open = ui
+            .add_enabled(exists, egui::Button::new("Open in editor"))
+            .on_hover_text(format!(
+                "Open with ${} ({{file}} and {{line}} placeholders) or the system default app",
+                actions::EDITOR_VARIABLE
+            ))
+            .on_disabled_hover_text("This file does not exist in the working tree");
+        if open.clicked() {
+            let line = prepared
+                .and_then(|prepared| patch::first_changed_line(&prepared.diff.rows))
+                .unwrap_or(1);
+            let sender = viewer.toasts.sender();
+            let name = file.path.to_string_lossy().into_owned();
+            match actions::open_in_editor(&path, line, move |error| {
+                let _ = sender.send((toast::Kind::Error, error));
+            }) {
+                Ok(()) => viewer.toasts.info(format!("Opening {name}")),
+                Err(error) => viewer.toasts.error(error),
+            }
+            ui.close();
+        }
+    })
+    .response
+}
+
+fn current_scroll_key(viewer: &Viewer) -> Option<(egui::Id, bool, bool)> {
+    viewer.selected.and_then(|index| {
+        viewer.comparison.as_ref().map(|c| {
+            (
+                file_id(c, index),
+                viewer.settings.split,
+                viewer.settings.full,
+            )
+        })
+    })
+}
+
+/// Code zoom and theme, shown from the toolbar's View menu.
+fn view_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
+    ui.menu_button("View", |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Code zoom");
+            let scroll_key = current_scroll_key(viewer);
+            if ui
+                .add_enabled(viewer.settings.code_zoom > 0.5, egui::Button::new("−"))
+                .on_hover_text("Zoom out (Ctrl+-)")
+                .clicked()
+            {
+                adjust_code_zoom(viewer, false, scroll_key);
+            }
+            ui.label(format!("{:.0}%", viewer.settings.code_zoom * 100.0));
+            if ui
+                .add_enabled(viewer.settings.code_zoom < 2.0, egui::Button::new("+"))
+                .on_hover_text("Zoom in (Ctrl++)")
+                .clicked()
+            {
+                adjust_code_zoom(viewer, true, scroll_key);
+            }
+            if ui
+                .add_enabled(
+                    (viewer.settings.code_zoom - 1.0).abs() > 0.001,
+                    egui::Button::new("Reset"),
+                )
+                .on_hover_text("Reset code zoom to 100%")
+                .clicked()
+            {
+                set_code_zoom(viewer, 1.0, scroll_key);
+            }
+        });
+        ui.separator();
+        ui.label("Theme");
+        let before = viewer.settings.theme;
+        for (theme, label, hint) in [
+            (
+                settings::Theme::System,
+                "System",
+                "Follow the operating system (dark if unknown)",
+            ),
+            (
+                settings::Theme::Light,
+                "Light",
+                "Always use the light theme",
+            ),
+            (settings::Theme::Dark, "Dark", "Always use the dark theme"),
+        ] {
+            ui.radio_value(&mut viewer.settings.theme, theme, label)
+                .on_hover_text(hint);
+        }
+        if viewer.settings.theme != before {
             ui.ctx().request_repaint();
         }
     });
+}
+
+/// Space left in a wrapping row before trailing controls whose width was
+/// measured on the previous frame, so they can be pushed to the right edge.
+fn trailing_space(ui: &egui::Ui, id: egui::Id) -> f32 {
+    let width = ui.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.0);
+    ui.available_size_before_wrap().x - width - ui.spacing().item_spacing.x
+}
+
+fn remember_trailing_width(ui: &egui::Ui, id: egui::Id, rect: egui::Rect) {
+    let width = rect.width();
+    if ui
+        .data(|data| data.get_temp::<f32>(id))
+        .is_none_or(|old| (old - width).abs() > 0.5)
+    {
+        ui.data_mut(|data| data.insert_temp(id, width));
+        ui.ctx().request_repaint();
+    }
 }
 
 fn toolbar_picker(
@@ -1318,6 +1635,20 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                 }
             });
         }
+        let menu_id = ui.id().with("toolbar_trailing");
+        if let Some(line) = viewer.comparison_line() {
+            let width = trailing_space(ui, menu_id).max(80.0);
+            ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&line).weak()).truncate())
+                    .on_hover_text(&line);
+            });
+        }
+        let space = trailing_space(ui, menu_id);
+        if space > 0.0 {
+            ui.add_space(space);
+        }
+        let menu = ui.scope(|ui| view_menu(ui, viewer)).response;
+        remember_trailing_width(ui, menu_id, menu.rect);
     });
     if let Some(error) = &viewer.history_error {
         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -1379,6 +1710,7 @@ fn draw(
         if let (Some(comparison), Some(index)) = (&viewer.comparison, viewer.selected) {
             if let Some(file) = comparison.files.get(index) {
                 ctx.copy_text(file.path.to_string_lossy().into_owned());
+                viewer.toasts.info("Copied path");
             }
         }
     }
@@ -1406,16 +1738,17 @@ fn draw(
         });
         adjust_code_zoom(&mut viewer, zoom_in, scroll_key);
     }
-    ctx.set_visuals(viewer_visuals(viewer.settings.light_mode));
+    let light = viewer.is_light(ctx);
+    ctx.set_visuals(viewer_visuals(light));
     ctx.style_mut(|style| style.spacing.scroll = scrollbar_style(false));
-    let backdrop = if viewer.settings.light_mode {
+    let backdrop = if light {
         egui::Color32::from_rgb(232, 229, 235)
     } else {
         egui::Color32::from_rgb(22, 21, 25)
     };
     ctx.layer_painter(egui::LayerId::background())
         .rect_filled(ctx.content_rect(), 0, backdrop);
-    let error_color = status_color('D', !viewer.settings.light_mode);
+    let error_color = status_color('D', !light);
     if viewer.staging_pending
         || viewer.refresh_pending
         || viewer.loading
@@ -1471,12 +1804,6 @@ fn draw(
                         }
                     });
                     ui.add_space(8.0);
-                    if let Some(error) = &viewer.refresh_error {
-                        ui.colored_label(error_color, format!("Auto-refresh failed: {error}"));
-                    }
-                    if let Some(error) = &viewer.staging_error {
-                        ui.colored_label(error_color, error);
-                    }
                     let mut selected = viewer.selected;
                     let mut action = None;
                     egui::ScrollArea::both()
@@ -1542,28 +1869,13 @@ fn draw(
     } else {
         viewer.sidebar_resize = None;
     }
-    egui::TopBottomPanel::bottom("workspace_footer")
-        .show_separator_line(false)
-        .frame(
-            pane_frame(
-                ctx,
-                egui::Margin {
-                    left: left_gutter,
-                    right: 8,
-                    top: 4,
-                    bottom: 8,
-                },
-            )
-            .inner_margin(egui::Margin::symmetric(12, 4)),
-        )
-        .show(ctx, |ui| workspace_footer(ui, &mut viewer));
     let frame = pane_frame(
         ctx,
         egui::Margin {
             left: left_gutter,
             right: 8,
             top: 4,
-            bottom: 4,
+            bottom: 8,
         },
     )
     .inner_margin(egui::Margin::symmetric(12, 10))
@@ -1594,120 +1906,7 @@ fn draw(
         };
         let file = &c.files[index];
         let result = viewer.cache.get(&index).cloned();
-        let full_path = file.path.to_string_lossy();
-        let name = file
-            .path
-            .file_name()
-            .unwrap_or(file.path.as_os_str())
-            .to_string_lossy();
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), 30.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                if c.working_tree {
-                    let unavailable = if file.status == "U" {
-                        Some("Resolve merge conflicts first")
-                    } else if viewer.staging_in_progress() {
-                        Some("Updating staging area…")
-                    } else if viewer.refresh_error.is_some() {
-                        Some("Reload the repository before staging")
-                    } else {
-                        None
-                    };
-                    let label = if file.staged {
-                        "Unstage file"
-                    } else {
-                        "Stage file"
-                    };
-                    let button = ui.add_enabled(
-                        unavailable.is_none(),
-                        egui::Button::new(label).fill(ui.visuals().selection.bg_fill),
-                    );
-                    if button
-                        .on_disabled_hover_text(unavailable.unwrap_or_default())
-                        .clicked()
-                    {
-                        viewer.toggle_staging(&[index]);
-                    }
-                }
-                ui.menu_button("Copy", |ui| {
-                    if ui
-                        .button("Copy path")
-                        .on_hover_text("Ctrl+Shift+C")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(full_path.to_string());
-                        ui.close();
-                    }
-                    let prepared = result
-                        .as_ref()
-                        .and_then(|result| result.as_ref().ok())
-                        .filter(|prepared| !prepared.diff.rows.is_empty());
-                    for (label, right) in [("Copy old file", false), ("Copy new file", true)] {
-                        let button = ui.add_enabled(prepared.is_some(), egui::Button::new(label));
-                        if let Some(prepared) = prepared.filter(|_| button.clicked()) {
-                            ui.ctx()
-                                .copy_text(view::file_text(&prepared.diff.rows, right));
-                            ui.close();
-                        }
-                    }
-                });
-                let tab_width = ui.available_width().clamp(0.0, 360.0);
-                let background = ui.visuals().widgets.hovered.bg_fill;
-                let accent = ui.visuals().selection.stroke.color;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 30.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let tab = egui::Frame::new()
-                            .fill(background)
-                            .corner_radius(5)
-                            .inner_margin(egui::Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
-                                ui.set_max_width((tab_width - 20.0).max(0.0));
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(name.as_ref()).strong())
-                                        .truncate(),
-                                )
-                            })
-                            .response;
-                        ui.painter().line_segment(
-                            [
-                                tab.rect.left_bottom() + egui::vec2(6.0, 0.0),
-                                tab.rect.right_bottom() - egui::vec2(6.0, 0.0),
-                            ],
-                            egui::Stroke::new(2.0, accent),
-                        );
-                        tab.on_hover_text(full_path.as_ref());
-                    },
-                );
-            },
-        );
-        ui.add_space(4.0);
-        if let Some(parent) = file.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            ui.add(
-                egui::Label::new(egui::RichText::new(parent.to_string_lossy()).small().weak())
-                    .truncate(),
-            )
-            .on_hover_text(full_path.as_ref());
-        }
-        if c.working_tree {
-            ui.label(
-                egui::RichText::new(if file.staged { "Staged" } else { "Unstaged" })
-                    .small()
-                    .weak(),
-            )
-            .on_hover_text(if file.staged {
-                "HEAD to index"
-            } else {
-                "Index to working tree"
-            });
-        }
-        if file.path != file.old_path {
-            ui.label(format!("Renamed from {}", file.old_path.display()));
-        }
-        ui.add_space(4.0);
-        view_controls(ui, &mut viewer);
+        diff_header(ui, &mut viewer, &c, index, result.as_ref());
         ui.separator();
         let Some(result) = result else {
             ui.spinner();
@@ -1732,7 +1931,7 @@ fn draw(
         let zoom = viewer.settings.code_zoom;
         let row_height = CODE_ROW_HEIGHT * zoom;
         let full = viewer.settings.full;
-        let show_change_marks = full && rows.len() as f32 * row_height > ui.available_height();
+        let show_change_marks = rows.len() as f32 * row_height > ui.available_height();
         let marks_width = 5.0;
         let overview_scroll_style = scrollbar_style(true);
         let (scroll_width, viewport_width) = if show_change_marks {
@@ -1752,9 +1951,10 @@ fn draw(
             content_width.max(viewport_width)
         };
         let horizontal_offset = if split {
+            let (old_heading, new_heading) = labels::column_labels(&viewer.target, &c, file);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = SPLIT_COLUMN_GAP;
-                for heading in ["Old", "New"] {
+                for heading in [old_heading, new_heading] {
                     ui.add_sized(
                         [width, ui.text_style_height(&egui::TextStyle::Body)],
                         egui::Label::new(egui::RichText::new(heading).weak())
@@ -1824,11 +2024,37 @@ fn draw(
                         },
                     )
                     .inner;
-                let (marks_rect, _) = ui.allocate_exact_size(
+                let (marks_rect, marks) = ui.allocate_exact_size(
                     egui::vec2(marks_width, output.inner_rect.height()),
-                    egui::Sense::hover(),
+                    egui::Sense::click_and_drag(),
+                );
+                let viewport = output.inner_rect.height();
+                let content = output.content_size.y;
+                let (top, bottom) =
+                    overview::visible_fraction(output.state.offset.y, viewport, content);
+                ui.painter().rect_filled(
+                    egui::Rect::from_x_y_ranges(
+                        marks_rect.x_range(),
+                        marks_rect.top() + top * marks_rect.height()
+                            ..=marks_rect.top() + bottom * marks_rect.height(),
+                    ),
+                    2.0,
+                    ui.visuals().weak_text_color().gamma_multiply(0.18),
                 );
                 paint_change_overview(ui, marks_rect, rows, &prepared.diff);
+                let marks = marks
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click or drag to jump to changes");
+                if let Some(pointer) = marks
+                    .interact_pointer_pos()
+                    .filter(|_| marks.is_pointer_button_down_on())
+                {
+                    let fraction = (pointer.y - marks_rect.top()) / marks_rect.height().max(1.0);
+                    let mut state = output.state;
+                    state.offset.y = overview::scroll_offset_for(fraction, viewport, content);
+                    state.store(ui.ctx(), output.id);
+                    ui.ctx().request_repaint();
+                }
                 output
             })
             .inner
@@ -1851,6 +2077,24 @@ fn draw(
             .scroll_offsets
             .insert(scroll_key, output.state.offset.y);
     });
+    let refresh_error = viewer
+        .refresh_error
+        .as_ref()
+        .map(|error| format!("Auto-refresh failed: {error}"));
+    viewer.toasts.sync(
+        "refresh",
+        refresh_error,
+        Some(("Retry", toast::Action::RetryRefresh)),
+    );
+    let staging_error = viewer.staging_error.clone();
+    viewer.toasts.sync("staging", staging_error, None);
+    for event in viewer.toasts.show(ctx) {
+        match event {
+            toast::Event::Action(toast::Action::RetryRefresh) => viewer.reload_now(),
+            toast::Event::Dismissed("staging") => viewer.staging_error = None,
+            toast::Event::Dismissed(_) => {}
+        }
+    }
     viewer.pending_scroll = None;
     store.save_changes(&viewer.settings);
     Ok(())
@@ -1907,6 +2151,11 @@ fn adjust_code_zoom(
     } else {
         (old_zoom - 0.1).max(0.5)
     };
+    set_code_zoom(viewer, new_zoom, scroll_key);
+}
+
+fn set_code_zoom(viewer: &mut Viewer, new_zoom: f32, scroll_key: Option<(egui::Id, bool, bool)>) {
+    let old_zoom = viewer.settings.code_zoom;
     if (new_zoom - old_zoom).abs() < f32::EPSILON {
         return;
     }
@@ -2936,5 +3185,78 @@ mod refresh_tests {
         );
         assert_eq!(viewer.selected_key(), Some(("file".into(), true)));
         assert_eq!(viewer.pending_scroll.unwrap().1, 75.0);
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn header_toolbar_and_toasts_render_at_any_width() {
+        let mut viewer = Viewer::start(
+            cli::Options {
+                repo: Some("/nonexistent-differ-test-repository".into()),
+                target: git::Target::Worktree,
+            },
+            Settings::default(),
+        );
+        let (requests, _received) = mpsc::channel();
+        viewer.requests = requests;
+        let file = git::ChangedFile {
+            path: "src/deep/file.rs".into(),
+            old_path: "src/deep/file.rs".into(),
+            status: "M".into(),
+            untracked: false,
+            staged: true,
+        };
+        let c = Arc::new(Comparison {
+            repo: "/nonexistent-differ-test-repository".into(),
+            old: "INDEX".into(),
+            new: "WORKTREE".into(),
+            label: "test".into(),
+            working_tree: true,
+            files: vec![file],
+        });
+        viewer.comparison = Some(c.clone());
+        viewer.selected = Some(0);
+        let prepared = Arc::new(Prepared::new(FileDiff {
+            rows: vec![git::DiffLine {
+                old: None,
+                new: Some(1),
+                text: "added".into(),
+                kind: LineKind::Added,
+            }],
+            summary: None,
+        }));
+        viewer.cache.insert(0, Ok(prepared));
+        viewer.toasts.info("Copied path");
+        viewer.refresh_error = Some("offline".into());
+        let ctx = egui::Context::default();
+        for width in [260.0, 1400.0, 1400.0] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("toolbar").show(ctx, |ui| toolbar(ui, &mut viewer));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let result = viewer.cache.get(&0).cloned();
+                        diff_header(ui, &mut viewer, &c, 0, result.as_ref());
+                    });
+                    let error = viewer.refresh_error.clone();
+                    viewer.toasts.sync("refresh", error, None);
+                    assert!(viewer.toasts.show(ctx).is_empty());
+                },
+            );
+        }
+        assert_eq!(
+            viewer.comparison_line().as_deref(),
+            Some("HEAD → Working tree")
+        );
     }
 }
