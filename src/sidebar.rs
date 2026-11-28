@@ -223,7 +223,6 @@ struct Output {
     selected: Option<usize>,
     toggle: Option<Vec<usize>>,
     error: Option<String>,
-    message_cleared: bool,
 }
 
 struct Context<'a> {
@@ -550,9 +549,8 @@ fn copy_menu(ui: &mut egui::Ui, out: &mut Output, repo: &Path, path: &Path, file
         ui.close();
     }
     if ui.button(reveal_label()).clicked() {
-        match reveal(repo, path) {
-            Ok(()) => out.message_cleared = true,
-            Err(error) => out.error = Some(error),
+        if let Err(error) = reveal(repo, path) {
+            out.error = Some(error);
         }
         ui.close();
     }
@@ -848,7 +846,7 @@ fn filter_field(ui: &mut egui::Ui, query: &mut String) {
 }
 
 /// The contents of the changed-files sidebar pane.
-pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison, error_color: egui::Color32) {
+pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("CHANGES").small().strong().weak());
         ui.weak(c.files.len().to_string());
@@ -873,20 +871,6 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison, error_color
     ui.add_space(4.0);
     filter_field(ui, &mut viewer.file_filter);
     ui.add_space(4.0);
-    if let Some(error) = &viewer.refresh_error {
-        ui.colored_label(error_color, format!("Auto-refresh failed: {error}"));
-    }
-    if let Some(error) = &viewer.staging_error {
-        ui.colored_label(error_color, error);
-    }
-    if let Some(error) = viewer.sidebar_error.clone() {
-        ui.horizontal(|ui| {
-            ui.colored_label(error_color, error);
-            if ui.small_button("×").on_hover_text("Dismiss").clicked() {
-                viewer.sidebar_error = None;
-            }
-        });
-    }
     let filtering = !viewer.file_filter.trim().is_empty();
     let visible = filter_visibility(c, &viewer.file_filter);
     let partial = partially_staged(c);
@@ -927,9 +911,7 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison, error_color
             }
         });
     if let Some(error) = out.error {
-        viewer.sidebar_error = Some(error);
-    } else if out.message_cleared {
-        viewer.sidebar_error = None;
+        viewer.toasts.error(error);
     }
     if let Some(indices) = out.toggle {
         viewer.toggle_staging(&indices);
@@ -1131,8 +1113,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| panel(ui, &mut viewer, &c, egui::Color32::RED));
+                    egui::CentralPanel::default().show(ctx, |ui| panel(ui, &mut viewer, &c));
                 },
             );
             assert_eq!(viewer.selected, Some(0));

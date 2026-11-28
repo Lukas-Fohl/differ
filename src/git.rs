@@ -667,6 +667,44 @@ pub fn load_file(c: &Comparison, index: usize) -> Result<FileDiff, String> {
     Ok(diff)
 }
 
+/// The unified diff of one file, with Git's default three context lines.
+pub fn file_patch(c: &Comparison, index: usize) -> Result<String, String> {
+    let file = c
+        .files
+        .get(index)
+        .ok_or_else(|| format!("file index {index} is out of range"))?;
+    let mut args = vec![arg("diff")];
+    args.extend(diff_flags());
+    args.extend([arg("--find-renames"), arg("--binary")]);
+    if file.untracked {
+        args.extend([arg("--no-index"), arg("--"), arg("/dev/null")]);
+        args.push(file.path.clone().into_os_string());
+        // `--no-index` exits with 1 when the inputs differ.
+        let out = git(&c.repo, &args)?;
+        return match out.status.code() {
+            Some(0 | 1) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            _ => Err(format!(
+                "git {} failed: {}",
+                display_args(&args),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        };
+    }
+    if file.staged {
+        args.push(arg("--cached"));
+    }
+    if !c.working_tree {
+        args.extend([arg(&c.old), arg(&c.new)]);
+    }
+    args.push(arg("--"));
+    if file.old_path != file.path {
+        args.push(literal_pathspec(&file.old_path));
+    }
+    args.push(literal_pathspec(&file.path));
+    let bytes = checked(&c.repo, &args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn full_file_rows(content: &[u8]) -> Vec<DiffLine> {
     let text = String::from_utf8_lossy(content);
     let lines: Vec<&str> = text.split_terminator('\n').collect();
@@ -1397,5 +1435,38 @@ mod tests {
         assert!(compare(&path, Target::Branch("main".into())).is_err());
         let repo = Repo::new();
         assert!(compare(&repo.0, Target::Commit("no-such-revision".into())).is_err());
+    }
+
+    #[test]
+    fn file_patch_covers_staged_unstaged_untracked_and_commits() {
+        let r = Repo::new();
+        fs::write(r.0.join("file"), "one\ntwo\n").unwrap();
+        let first = r.commit("first");
+        fs::write(r.0.join("file"), "one\nstaged\n").unwrap();
+        r.run(&["add", "file"]);
+        fs::write(r.0.join("file"), "one\nworking\n").unwrap();
+        fs::write(r.0.join("new file"), "fresh\n").unwrap();
+        let c = compare(&r.0, Target::Worktree).unwrap();
+        let patch = |path: &str, staged: bool| {
+            let index = c
+                .files
+                .iter()
+                .position(|f| f.path == Path::new(path) && f.staged == staged)
+                .unwrap();
+            file_patch(&c, index).unwrap()
+        };
+        let staged = patch("file", true);
+        assert!(staged.contains("-two\n+staged\n"), "{staged}");
+        let unstaged = patch("file", false);
+        assert!(unstaged.contains("-staged\n+working\n"), "{unstaged}");
+        let untracked = patch("new file", false);
+        assert!(untracked.contains("+++ b/new file"), "{untracked}");
+        assert!(untracked.contains("+fresh\n"), "{untracked}");
+        r.run(&["add", "-A"]);
+        r.run(&["commit", "-qm", "second"]);
+        let c = compare(&r.0, Target::Commit("HEAD".into())).unwrap();
+        assert_eq!(c.old, first);
+        let committed = file_patch(&c, 0).unwrap();
+        assert!(committed.contains("-two\n+working\n"), "{committed}");
     }
 }
