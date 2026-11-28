@@ -6,7 +6,7 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use differ::{
     cli,
     git::{self, Comparison, FileDiff, LineKind},
-    view,
+    projects, view,
 };
 use settings::Settings;
 use std::{
@@ -691,7 +691,7 @@ impl Viewer {
                         self.tree = Tree::new(&c, false);
                         self.staged_tree = Tree::new(&c, true);
                         self.selected = (!c.files.is_empty()).then_some(0);
-                        self.settings.last_repo = Some(c.repo.clone());
+                        self.settings.remember_project(&c.repo);
                         self.comparison = Some(c);
                     }
                     Err(error) => self.error = Some(error),
@@ -1017,14 +1017,29 @@ fn project_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
     let button = ui
         .button(format!("Project · {}", compact_label(&name, 16)))
         .on_hover_text(repo.to_string_lossy());
+    let just_opened = button.clicked();
     egui::Popup::menu(&button)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
+            let path_id = egui::Id::new("project_path");
+            if just_opened {
+                // Select the whole path so typing replaces it.
+                let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), path_id)
+                    .unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(viewer.repo_input.chars().count()),
+                    )));
+                state.store(ui.ctx(), path_id);
+                ui.memory_mut(|memory| memory.request_focus(path_id));
+            }
             let path_before_edit = viewer.repo_input.clone();
             let path_response = ui
                 .add(
                     egui::TextEdit::singleline(&mut viewer.repo_input)
-                        .id(egui::Id::new("project_path"))
+                        .id(path_id)
                         .desired_width(250.0)
                         .hint_text("path relative to $HOME or absolute"),
                 )
@@ -1048,7 +1063,6 @@ fn project_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
                         .set_directory(directory)
                         .pick_folder()
                     {
-                        viewer.repo_input = project_path_for_input(&path);
                         selected_folder = Some(path);
                     }
                 }
@@ -1067,17 +1081,14 @@ fn project_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
                     )
                 });
                 if let Some(repo) = repo_to_open {
-                    viewer.branch_filter.clear();
-                    viewer.commit_filter.clear();
-                    viewer.repo = repo;
-                    viewer.target = git::Target::Worktree;
-                    viewer.history_source = None;
-                    viewer.history = None;
-                    viewer.history_limit = 100;
-                    viewer.reload(None, false);
+                    open_project(viewer, repo);
                     ui.close();
                 }
             });
+            if let Some(repo) = recent_projects(ui, viewer) {
+                open_project(viewer, repo);
+                ui.close();
+            }
             ui.separator();
             if ui.button("Reload").clicked() {
                 if viewer.comparison.is_some() {
@@ -1090,6 +1101,106 @@ fn project_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
                 ui.close();
             }
         });
+}
+
+/// Switch to another repository, starting from its working-tree changes.
+fn open_project(viewer: &mut Viewer, repo: std::path::PathBuf) {
+    viewer.repo_input = project_path_for_input(&repo);
+    viewer.branch_filter.clear();
+    viewer.commit_filter.clear();
+    viewer.repo = repo;
+    viewer.target = git::Target::Worktree;
+    viewer.history_source = None;
+    viewer.history = None;
+    viewer.history_limit = 100;
+    viewer.reload(None, false);
+}
+
+/// The Recent section of the Project menu; returns a project to open.
+fn recent_projects(ui: &mut egui::Ui, viewer: &mut Viewer) -> Option<std::path::PathBuf> {
+    if viewer.settings.recent_repos.is_empty() {
+        return None;
+    }
+    ui.separator();
+    ui.label(egui::RichText::new("RECENT").small().strong().weak());
+    let current = viewer.comparison.as_ref().map(|c| c.repo.clone());
+    let home = home_directory();
+    let mut choice = None;
+    for repo in &viewer.settings.recent_repos {
+        let is_current = current.as_ref() == Some(repo);
+        let exists = repo.is_dir();
+        let name = repo
+            .file_name()
+            .unwrap_or(repo.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let path = compact_label(&projects::shorten_home(repo, &home), 40);
+        let mut button = egui::Button::selectable(
+            is_current,
+            (
+                egui::RichText::new(compact_label(&name, 28)).strong(),
+                egui::RichText::new(path).weak().small(),
+            ),
+        );
+        if is_current {
+            button = button.right_text(egui::RichText::new("current").weak().small());
+        }
+        let response = ui.add_enabled(exists && !is_current, button);
+        let response = if !exists {
+            response.on_disabled_hover_text(format!("Folder not found: {}", repo.display()))
+        } else if is_current {
+            response.on_disabled_hover_text(format!("Current project: {}", repo.display()))
+        } else {
+            response.on_hover_text(repo.to_string_lossy())
+        };
+        if response.clicked() {
+            choice = Some(repo.clone());
+        }
+    }
+    if ui.small_button("Clear recent").clicked() {
+        viewer.settings.recent_repos.clear();
+    }
+    choice
+}
+
+/// Open a folder dropped onto the window, and show a hint while dragging.
+fn handle_dropped_folder(ctx: &egui::Context, viewer: &mut Viewer) {
+    let (hovering, dropped) = ctx.input(|input| {
+        (
+            !input.raw.hovered_files.is_empty(),
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .find_map(|file| file.path.clone()),
+        )
+    });
+    if let Some(path) = dropped {
+        let folder = projects::folder_for_drop(&path, path.is_dir());
+        open_project(viewer, folder);
+    }
+    if hovering {
+        let rect = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop_overlay"),
+        ));
+        let visuals = ctx.style().visuals.clone();
+        painter.rect_filled(rect, 0, visuals.panel_fill.gamma_multiply(0.85));
+        painter.rect_stroke(
+            rect.shrink(12.0),
+            12,
+            egui::Stroke::new(2.0, visuals.selection.stroke.color),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop a folder to open it",
+            egui::FontId::proportional(20.0),
+            visuals.text_color(),
+        );
+    }
 }
 
 fn view_controls(ui: &mut egui::Ui, viewer: &mut Viewer) {
@@ -1186,6 +1297,36 @@ fn toolbar_picker(
     .inner
 }
 
+/// One commit picker entry: `hash  subject…  author · 2d ago`, with full details on hover.
+fn commit_row(
+    ui: &mut egui::Ui,
+    commit: &git::CommitSummary,
+    selected: bool,
+    now: i64,
+) -> egui::Response {
+    use egui::AtomExt;
+    let meta = format!(
+        "{} · {}",
+        compact_label(&commit.author, 18),
+        projects::relative_time(now, commit.time)
+    );
+    let button = egui::Button::selectable(
+        selected,
+        (
+            egui::RichText::new(&commit.short_id).monospace(),
+            egui::RichText::new(&commit.subject).atom_shrink(true),
+        ),
+    )
+    .right_text(egui::RichText::new(meta).weak())
+    .truncate()
+    .min_size(egui::vec2(ui.available_width(), 0.0));
+    ui.add(button).on_hover_ui(|ui| {
+        ui.label(egui::RichText::new(&commit.id).monospace());
+        ui.label(format!("{} · {}", commit.author, commit.date));
+        ui.label(&commit.subject);
+    })
+}
+
 fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
     let mut branch_choice = None;
     let mut target_choice = None;
@@ -1216,16 +1357,36 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                     picker_filter(ui, &mut branch_filter, "Filter branches…", !was_open);
                     let query = view::fold_filter_text(&branch_filter);
                     let mut matches = 0;
-                    for branch in &history.branches.local {
+                    let current = history
+                        .branches
+                        .current
+                        .as_ref()
+                        .filter(|name| history.branches.local.contains(name));
+                    let ordered = current.into_iter().chain(
+                        history
+                            .branches
+                            .local
+                            .iter()
+                            .filter(|name| Some(*name) != current),
+                    );
+                    for branch in ordered {
                         if !view::filter_matches(&query, &[branch]) {
                             continue;
                         }
                         matches += 1;
                         let source = format!("refs/heads/{branch}");
-                        if ui
-                            .selectable_label(history.source == source, branch)
-                            .clicked()
-                        {
+                        let mut button = egui::Button::selectable(history.source == source, branch)
+                            .min_size(egui::vec2(ui.available_width(), 0.0));
+                        if Some(branch) == current {
+                            button = button.right_text(egui::RichText::new("● current").weak());
+                        }
+                        let response = ui.add(button);
+                        let response = if Some(branch) == current {
+                            response.on_hover_text("Checked-out branch")
+                        } else {
+                            response
+                        };
+                        if response.clicked() {
                             branch_choice = Some(source);
                             ui.close();
                         }
@@ -1263,6 +1424,9 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                     .unwrap_or_else(|| (format!("Commit {}", compact_label(id, 8)), id.clone())),
             };
             toolbar_picker(ui, "commit_selector", selected_label, 3, |ui, was_open| {
+                let width = (ui.ctx().content_rect().width() - 48.0).clamp(220.0, 460.0);
+                ui.set_min_width(width);
+                ui.set_max_width(width);
                 picker_filter(ui, &mut commit_filter, "Filter commits…", !was_open);
                 if ui
                     .selectable_label(
@@ -1276,23 +1440,23 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                 }
                 let query = view::fold_filter_text(&commit_filter);
                 let mut matches = 0;
+                let now = projects::unix_now();
                 for commit in &history.commits {
                     if !view::filter_matches(
                         &query,
-                        &[&commit.id, &commit.short_id, &commit.subject],
+                        &[
+                            &commit.id,
+                            &commit.short_id,
+                            &commit.subject,
+                            &commit.author,
+                        ],
                     ) {
                         continue;
                     }
                     matches += 1;
                     let selected =
                         matches!(&viewer.target, git::Target::Commit(id) if id == &commit.id);
-                    if ui
-                        .selectable_label(
-                            selected,
-                            format!("{} — {}", commit.short_id, commit.subject),
-                        )
-                        .clicked()
-                    {
+                    if commit_row(ui, commit, selected, now).clicked() {
                         target_choice = Some(git::Target::Commit(commit.id.clone()));
                         ui.close();
                     }
@@ -1438,6 +1602,7 @@ fn draw(
             },
         ))
         .show(ctx, |ui| toolbar(ui, &mut viewer));
+    handle_dropped_folder(ctx, &mut viewer);
     let left_gutter = if viewer.comparison.is_some() { 0 } else { 8 };
     if let Some(c) = viewer.comparison.clone() {
         let max_sidebar_width = (ctx.content_rect().width() - 220.0 - SIDEBAR_DIVIDER_WIDTH)
@@ -2637,9 +2802,37 @@ mod refresh_tests {
             Err("not a repository".into()),
         ));
         assert_eq!(viewer.settings.last_repo.as_ref(), Some(&last));
+        assert!(viewer.settings.recent_repos.is_empty());
         let comparison = second.request(None).comparison;
         viewer.accept(Event::Comparison(0, target, Ok(comparison.clone())));
         assert_eq!(viewer.settings.last_repo.as_ref(), Some(&comparison.repo));
+        assert_eq!(viewer.settings.recent_repos, vec![comparison.repo.clone()]);
+    }
+
+    #[test]
+    fn opening_a_recent_or_dropped_project_resets_revision_state() {
+        let repo = Repo::new();
+        let (mut viewer, requests) = viewer(repo.request(None).comparison);
+        viewer.branch_filter = "x".into();
+        viewer.commit_filter = "y".into();
+        viewer.target = git::Target::Commit("abc".into());
+        viewer.history_source = Some("refs/heads/other".into());
+        viewer.history_limit = 300;
+        let dropped = repo.0.join("file.txt");
+        repo.write("file.txt", "x");
+        open_project(
+            &mut viewer,
+            projects::folder_for_drop(&dropped, dropped.is_dir()),
+        );
+        assert_eq!(viewer.repo, repo.0);
+        assert_eq!(viewer.target, git::Target::Worktree);
+        assert!(viewer.branch_filter.is_empty() && viewer.commit_filter.is_empty());
+        assert!(viewer.history_source.is_none());
+        assert_eq!(viewer.history_limit, 100);
+        let Request::Reload { repo: opened, .. } = requests.try_recv().unwrap() else {
+            panic!("opening a project should reload");
+        };
+        assert_eq!(opened, repo.0);
     }
 
     #[test]
