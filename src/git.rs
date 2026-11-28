@@ -484,7 +484,22 @@ pub fn toggle_staging_files(repo: &Path, files: &[ChangedFile]) -> Result<(), St
     checked(repo, &args).map(|_| ())
 }
 
+/// Options that change how a single file's diff is computed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LoadOptions {
+    /// Pass `--ignore-all-space` (`-w`), so whitespace-only edits are context.
+    pub ignore_whitespace: bool,
+}
+
 pub fn load_file(c: &Comparison, index: usize) -> Result<FileDiff, String> {
+    load_file_with(c, index, LoadOptions::default())
+}
+
+pub fn load_file_with(
+    c: &Comparison,
+    index: usize,
+    options: LoadOptions,
+) -> Result<FileDiff, String> {
     let file = c
         .files
         .get(index)
@@ -528,6 +543,9 @@ pub fn load_file(c: &Comparison, index: usize) -> Result<FileDiff, String> {
         arg("--full-index"),
         arg("--unified=2147483647"),
     ]);
+    if options.ignore_whitespace {
+        args.push(arg("--ignore-all-space"));
+    }
     if file.staged {
         args.push(arg("--cached"));
     }
@@ -553,11 +571,16 @@ pub fn load_file(c: &Comparison, index: usize) -> Result<FileDiff, String> {
                 || line.starts_with("Subproject commit ")
         })
     });
+    let whitespace_only =
+        options.ignore_whitespace && diff.rows.is_empty() && diff.summary.is_none();
     if diff.rows.is_empty()
         && !is_non_text_summary
         && file.status != "D"
-        && (file.status.starts_with('R') || mode_only)
+        && (file.status.starts_with('R') || mode_only || whitespace_only)
     {
+        if whitespace_only {
+            diff.summary = Some("Only whitespace changed (ignored)".to_owned());
+        }
         let content = if c.working_tree && !file.staged {
             std::fs::read(c.repo.join(&file.path)).map_err(|e| e.to_string())?
         } else {
@@ -800,6 +823,41 @@ mod tests {
         assert_eq!(commit_history(&r.0, "HEAD", 0, 1).unwrap()[0].id, second);
         r.run(&["checkout", "-q", "--orphan", "empty"]);
         assert!(commit_history(&r.0, "HEAD", 0, 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ignore_whitespace_hides_whitespace_only_edits() {
+        let r = Repo::new();
+        fs::write(r.0.join("code.txt"), "a\n  b\nc\n").unwrap();
+        fs::write(r.0.join("spaces.txt"), "x\ny\n").unwrap();
+        r.commit("initial");
+        fs::write(r.0.join("code.txt"), "a\n\tb\nc d\n").unwrap();
+        fs::write(r.0.join("spaces.txt"), "x \n  y\n").unwrap();
+        let c = compare(&r.0, Target::Worktree).unwrap();
+        let index = |name: &str| c.files.iter().position(|f| f.path == Path::new(name));
+        let changed = |diff: &FileDiff| {
+            diff.rows
+                .iter()
+                .filter(|row| row.kind != LineKind::Context)
+                .map(|row| row.text.clone())
+                .collect::<Vec<_>>()
+        };
+        let code = index("code.txt").unwrap();
+        assert_eq!(
+            changed(&load_file(&c, code).unwrap()),
+            vec!["  b", "c", "\tb", "c d"]
+        );
+        let ignore = LoadOptions {
+            ignore_whitespace: true,
+        };
+        assert_eq!(
+            changed(&load_file_with(&c, code, ignore).unwrap()),
+            vec!["c", "c d"]
+        );
+        let spaces = load_file_with(&c, index("spaces.txt").unwrap(), ignore).unwrap();
+        assert!(changed(&spaces).is_empty());
+        assert_eq!(spaces.rows.len(), 2);
+        assert!(spaces.summary.unwrap().contains("whitespace"));
     }
 
     #[test]

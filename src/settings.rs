@@ -14,6 +14,8 @@ pub struct Settings {
     pub light_mode: bool,
     pub code_zoom: f32,
     pub sidebar_width: f32,
+    pub ignore_whitespace: bool,
+    pub wrap: bool,
     pub last_repo: Option<PathBuf>,
 }
 
@@ -25,6 +27,8 @@ impl Default for Settings {
             light_mode: false,
             code_zoom: 1.0,
             sidebar_width: 244.0,
+            ignore_whitespace: false,
+            wrap: false,
             last_repo: None,
         }
     }
@@ -81,6 +85,10 @@ impl Settings {
                     settings.sidebar_width =
                         bounded(value, settings.sidebar_width, SIDEBAR_MIN, SIDEBAR_MAX)
                 }
+                "ignore_whitespace" => {
+                    settings.ignore_whitespace = value.parse().unwrap_or(settings.ignore_whitespace)
+                }
+                "wrap" => settings.wrap = value.parse().unwrap_or(settings.wrap),
                 _ => {}
             }
         }
@@ -108,8 +116,14 @@ impl Settings {
         let result = (|| {
             write!(
                 output,
-                "differ-settings-v1\nsplit={}\nfull={}\nlight={}\nzoom={}\nsidebar_width={}\n\n",
-                self.split, self.full, self.light_mode, self.code_zoom, self.sidebar_width
+                "differ-settings-v1\nsplit={}\nfull={}\nlight={}\nzoom={}\nsidebar_width={}\nignore_whitespace={}\nwrap={}\n\n",
+                self.split,
+                self.full,
+                self.light_mode,
+                self.code_zoom,
+                self.sidebar_width,
+                self.ignore_whitespace,
+                self.wrap
             )?;
             if let Some(repo) = &self.last_repo {
                 #[cfg(unix)]
@@ -154,6 +168,8 @@ mod tests {
             light_mode: true,
             code_zoom: 1.3,
             sidebar_width: 300.0,
+            ignore_whitespace: true,
+            wrap: true,
             last_repo: Some(directory.join("project with spaces")),
         };
         settings.save(&file).unwrap();
@@ -175,5 +191,19 @@ mod tests {
         assert_eq!(settings.sidebar_width, SIDEBAR_MIN);
         assert_eq!(settings.last_repo, None);
         assert_eq!(Settings::decode(b"truncated"), Settings::default());
+    }
+
+    #[test]
+    fn older_settings_files_default_the_newer_view_options() {
+        let settings = Settings::decode(
+            b"differ-settings-v1\nsplit=true\nfull=false\nlight=true\nzoom=1.2\nsidebar_width=250\n\n/repo",
+        );
+        assert!(settings.split && settings.light_mode);
+        assert!(!settings.ignore_whitespace);
+        assert!(!settings.wrap);
+        let settings =
+            Settings::decode(b"differ-settings-v1\nwrap=true\nignore_whitespace=nope\n\n");
+        assert!(settings.wrap);
+        assert!(!settings.ignore_whitespace);
     }
 }

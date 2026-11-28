@@ -28,7 +28,7 @@ Revisions and working-tree changes are loaded at startup. While the app is focus
 
 ## Interface
 
-Differ saves the theme, diff layout, context mode, code zoom, sidebar width, and last project on this machine. On Linux, the file is `$XDG_CONFIG_HOME/differ/settings` or `~/.config/differ/settings`.
+Differ saves the theme, diff layout, context mode, whitespace and wrap options, code zoom, sidebar width, and last project on this machine. On Linux, the file is `$XDG_CONFIG_HOME/differ/settings` or `~/.config/differ/settings`.
 
 Select a changed file in the collapsible tree. Working-tree files are grouped into **Staged** and **Unstaged** sections. Single-click previews that section’s diff. Use **Stage file** or **Unstage file** above the diff, or double-click the file in the sidebar. Both actions preserve its working-tree contents. Double-click a directory row to stage or unstage all changed files beneath it, including nested directories. Single-click still expands or collapses the directory. Partially staged files appear in both sections. Conflicted files must be resolved before using these actions. Drag the sidebar divider to resize it. In **Project**, edit the path or browse with the native folder dialog to switch repositories without restarting. Relative paths in the project field are resolved from `$HOME`.
 
@@ -38,8 +38,12 @@ Select a changed file in the collapsible tree. Working-tree files are grouped in
 - **Auto-refresh / Reload:** refresh working-tree changes, branches, history, and branch comparisons while preserving the current view. Selected historical commits stay fixed. History follows external checkouts unless you explicitly choose a branch. Refresh failures keep the last view visible and temporarily disable staging until recovery. Detached HEAD and repositories without commits are supported. CLI startup targets remain supported, including explicitly supplied remote refs.
 - **Inline / Side by side:** one combined diff or aligned old/new columns with shared scrolling. Swipe horizontally or use Shift + mouse wheel over either column to scroll both together.
 - **Changes / Full file:** three context lines around each change, or every line including removed content.
+- **Collapsed context:** in Changes mode, click a `··· N unchanged lines ···` row to show the hidden lines; for long gaps, **↓ 20** / **↑ 20** reveal 20 lines below the previous change or above the next one. The row also names the nearest preceding function or section header, using Git's default rule (a line starting with a letter, `_` or `$`). Revealed lines reset when the file's diff changes or a project is opened.
+- **Ignore whitespace:** reload diffs with `git diff -w`, so lines differing only in whitespace appear unchanged (showing the new text, which **Copy old file** then also copies). Files with only whitespace changes show their contents with a note.
+- **Wrap lines:** soft-wrap long lines at the pane width instead of scrolling horizontally. Line numbers stay beside the first visual line.
+- **Highlighting:** code is syntax-highlighted by file extension, file name or first line (dark and light palettes follow the theme). Old and new text are highlighted separately so multi-line comments and strings stay correct. In paired removed/added lines, the changed words get a stronger background in both layouts. Files over 1 MB and lines over 2000 bytes are shown without syntax colors; large files are colored shortly after they appear.
 - Drag to select visible code text and use the system copy shortcut. The **Copy** menu also copies the path. **Copy old file / Copy new file** copies the complete side, without line numbers or diff markers.
-- Horizontal scrolling preserves long lines. Tabs display as four spaces; copied file text retains tabs.
+- Without wrapping, horizontal scrolling preserves long lines. Tabs display as four spaces; copied file text retains tabs.
 
 Added/removed lines use both colors and `+`/`−` markers. Binary files and submodules show metadata. Untracked symlinks are listed without following their targets. Non-UTF-8 text is displayed with replacement characters. Files load in a background worker and are cached during the session; only visible rows are rendered. Extremely large files still require memory for their full diff and presentation indices.
 

@@ -1,6 +1,7 @@
 //! Presentation helpers for rendering unified diffs.
 
 use crate::git::{DiffLine, LineKind};
+use std::ops::Range;
 
 /// A row in the presentation model. Indices refer to the original diff lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +67,17 @@ fn note_row(index: usize, split: bool, preceding: Option<LineKind>) -> DisplayRo
 
 /// Build inline or side-by-side rows, optionally collapsing distant context.
 pub fn display_rows(lines: &[DiffLine], split: bool, full: bool) -> Vec<DisplayRow> {
+    display_rows_revealed(lines, split, full, &[])
+}
+
+/// Like [`display_rows`], but lines inside `revealed` (diff-line index ranges)
+/// stay visible in Changes mode instead of being collapsed into gaps.
+pub fn display_rows_revealed(
+    lines: &[DiffLine],
+    split: bool,
+    full: bool,
+    revealed: &[Range<usize>],
+) -> Vec<DisplayRow> {
     let mut expanded = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -154,6 +166,12 @@ pub fn display_rows(lines: &[DiffLine], split: bool, full: bool) -> Vec<DisplayR
             }
         }
     }
+    for range in revealed {
+        let end = range.end.min(lines.len());
+        for kept in keep.iter_mut().take(end).skip(range.start) {
+            *kept = true;
+        }
+    }
     let mut rows = Vec::new();
     let mut k = 0;
     while k < expanded.len() {
@@ -182,6 +200,106 @@ pub fn display_rows(lines: &[DiffLine], split: bool, full: bool) -> Vec<DisplayR
         }
     }
     rows
+}
+
+/// Diff-line indices hidden by the gap row at `index`. Rows bordering a gap
+/// are always context (or notes), so their indices delimit the hidden lines.
+pub fn gap_lines(rows: &[DisplayRow], index: usize, line_count: usize) -> Range<usize> {
+    let bound = |row: &DisplayRow| row.left.or(row.right);
+    let start = index
+        .checked_sub(1)
+        .and_then(|prev| bound(&rows[prev]))
+        .map_or(0, |line| line + 1);
+    let end = rows
+        .get(index + 1)
+        .and_then(bound)
+        .unwrap_or(line_count)
+        .max(start);
+    start..end
+}
+
+/// Add `range` to a sorted, non-overlapping list of revealed ranges.
+pub fn reveal(revealed: &mut Vec<Range<usize>>, range: Range<usize>) {
+    if range.is_empty() {
+        return;
+    }
+    revealed.push(range);
+    revealed.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(revealed.len());
+    for range in revealed.drain(..) {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    *revealed = merged;
+}
+
+/// Indices of old-side lines that look like function or section headers,
+/// using Git's default `funcname` rule: the line starts with a letter, `_` or `$`.
+pub fn function_lines(lines: &[DiffLine]) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| matches!(line.kind, LineKind::Context | LineKind::Removed))
+        .filter(|(_, line)| {
+            line.text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The nearest function header before diff line `before`, like the context
+/// Git prints after `@@` in a hunk header. `functions` comes from [`function_lines`].
+pub fn function_context<'a>(
+    lines: &'a [DiffLine],
+    functions: &[usize],
+    before: usize,
+) -> Option<&'a str> {
+    let position = functions.partition_point(|&line| line < before);
+    let line = functions.get(position.checked_sub(1)?)?;
+    let text = lines[*line].text.trim_end();
+    Some(match text.char_indices().nth(80) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    })
+}
+
+/// Displayed width of a line in characters, with tabs expanded to four spaces.
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+}
+
+/// Number of visual lines a row of `width` characters needs when wrapped.
+pub fn visual_lines(width: usize, chars_per_line: usize) -> usize {
+    width.div_ceil(chars_per_line.max(1)).max(1)
+}
+
+/// Cumulative visual-line offsets for wrapped rows: `offsets[i]` is the first
+/// visual line of row `i`, and the last entry is the total line count.
+/// `widths` holds [`display_width`] for every diff line.
+pub fn wrapped_offsets(rows: &[DisplayRow], widths: &[usize], chars_per_line: usize) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    let mut total = 0;
+    offsets.push(0);
+    for row in rows {
+        let lines = if row.gap.is_some() {
+            1
+        } else {
+            [row.left, row.right]
+                .into_iter()
+                .flatten()
+                .map(|index| visual_lines(widths[index], chars_per_line))
+                .max()
+                .unwrap_or(1)
+        };
+        total += lines;
+        offsets.push(total);
+    }
+    offsets
 }
 
 /// Reconstruct one side of a diff, including its final newline when present.
@@ -399,6 +517,90 @@ mod tests {
                 gap: None
             }
         );
+    }
+
+    #[test]
+    fn revealing_gap_lines_expands_fully_or_partially() {
+        let mut lines = vec![line(LineKind::Context, "ctx"); 30];
+        lines[0] = line(LineKind::Added, "first");
+        lines[29] = line(LineKind::Removed, "last");
+        for split in [false, true] {
+            let rows = display_rows(&lines, split, false);
+            let gap = rows.iter().position(|r| r.gap.is_some()).unwrap();
+            assert_eq!(rows[gap].gap, Some(22));
+            assert_eq!(gap_lines(&rows, gap, lines.len()), 4..26);
+
+            let mut revealed = Vec::new();
+            reveal(&mut revealed, 4..9);
+            reveal(&mut revealed, 21..26);
+            let partial = display_rows_revealed(&lines, split, false, &revealed);
+            assert_eq!(partial.len(), rows.len() + 10);
+            assert_eq!(partial[gap + 5].gap, Some(12));
+            assert_eq!(gap_lines(&partial, gap + 5, lines.len()), 9..21);
+
+            reveal(&mut revealed, 9..21);
+            assert_eq!(revealed, vec![4..26]);
+            assert_eq!(
+                display_rows_revealed(&lines, split, false, &revealed),
+                display_rows(&lines, split, true)
+            );
+        }
+    }
+
+    #[test]
+    fn leading_and_trailing_gaps_cover_file_edges() {
+        let mut lines = vec![line(LineKind::Context, "ctx"); 12];
+        lines[6] = line(LineKind::Added, "middle");
+        let rows = display_rows(&lines, false, false);
+        assert_eq!(gap_lines(&rows, 0, lines.len()), 0..3);
+        let last = rows.len() - 1;
+        assert_eq!(gap_lines(&rows, last, lines.len()), 10..12);
+    }
+
+    #[test]
+    fn function_context_uses_the_nearest_preceding_header() {
+        let lines = [
+            line(LineKind::Context, "fn alpha() {"),
+            line(LineKind::Context, "    body"),
+            line(LineKind::Removed, "_beta:"),
+            line(LineKind::Added, "added_header"),
+            line(LineKind::Context, "    tail   "),
+            line(LineKind::Context, "}"),
+        ];
+        let functions = function_lines(&lines);
+        assert_eq!(functions, vec![0, 2]);
+        assert_eq!(function_context(&lines, &functions, 0), None);
+        assert_eq!(
+            function_context(&lines, &functions, 2),
+            Some("fn alpha() {")
+        );
+        assert_eq!(function_context(&lines, &functions, 5), Some("_beta:"));
+    }
+
+    #[test]
+    fn wrapped_offsets_use_the_taller_side() {
+        assert_eq!(display_width("\tab"), 6);
+        assert_eq!(visual_lines(0, 10), 1);
+        assert_eq!(visual_lines(10, 10), 1);
+        assert_eq!(visual_lines(11, 10), 2);
+        let rows = [
+            DisplayRow {
+                left: Some(0),
+                right: Some(1),
+                gap: None,
+            },
+            DisplayRow {
+                left: None,
+                right: None,
+                gap: Some(40),
+            },
+            DisplayRow {
+                left: Some(2),
+                right: None,
+                gap: None,
+            },
+        ];
+        assert_eq!(wrapped_offsets(&rows, &[5, 25, 30], 10), vec![0, 3, 4, 7]);
     }
 
     #[test]
