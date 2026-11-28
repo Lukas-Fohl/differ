@@ -283,6 +283,9 @@ pub fn handle_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
 
 /// Resolve a pending change-block jump for the visible diff. Returns the
 /// scroll offset to apply, if any.
+/// Row lookup for variable-height (wrapped) rows: y → row, row → top y.
+pub type RowGeometry<'a> = (&'a dyn Fn(f32) -> usize, &'a dyn Fn(usize) -> f32);
+
 pub fn take_change_jump(
     viewer: &mut Viewer,
     scroll_key: (egui::Id, bool, bool),
@@ -290,6 +293,7 @@ pub fn take_change_jump(
     diff: &FileDiff,
     pitch: f32,
     viewport: f32,
+    geometry: Option<RowGeometry>,
 ) -> Option<f32> {
     let forward = viewer.change_jump.take()?;
     let offset = viewer
@@ -302,7 +306,21 @@ pub fn take_change_jump(
         .filter(|(key, _)| *key == scroll_key)
         .map(|(_, row)| row);
     let starts = change_block_starts(rows, diff);
-    let (row, offset) = change_jump(&starts, cursor, offset, pitch, viewport, forward)?;
+    let (row, offset) = match geometry {
+        // Variable row heights (wrapping): work in row units, then convert.
+        Some((row_at, row_top)) => {
+            let (row, top_row) = change_jump(
+                &starts,
+                cursor,
+                row_at(offset) as f32,
+                1.0,
+                viewport / pitch.max(f32::EPSILON),
+                forward,
+            )?;
+            (row, row_top(top_row as usize))
+        }
+        None => change_jump(&starts, cursor, offset, pitch, viewport, forward)?,
+    };
     viewer.change_cursor = Some((scroll_key, row));
     Some(offset)
 }

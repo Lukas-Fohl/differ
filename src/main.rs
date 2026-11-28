@@ -1,3 +1,4 @@
+mod highlight;
 mod keys;
 mod settings;
 mod sidebar;
@@ -9,14 +10,14 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use differ::{
     actions, cli,
     git::{self, Comparison, FileDiff, LineKind},
-    labels, overview, patch, projects, view,
+    labels, overview, patch, projects, view, worddiff,
 };
 use settings::Settings;
 use sidebar::Tree;
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicU64, Ordering},
-    sync::{Arc, mpsc},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -25,23 +26,98 @@ struct Prepared {
     diff: FileDiff,
     layouts: [Vec<view::DisplayRow>; 4],
     width: usize,
+    /// Displayed width in characters of every diff line, for soft wrapping.
+    line_widths: Vec<usize>,
+    /// Lines usable as `@@ … @@ fn name` context on gap rows.
+    functions: Vec<usize>,
+    decorations: OnceLock<Decorations>,
+    decorating: AtomicBool,
 }
+
+/// Word-level emphasis and syntax colors; computed once per prepared file,
+/// off the UI thread.
+struct Decorations {
+    emphasis: worddiff::Emphasis,
+    syntax: highlight::LineSpans,
+}
+
+/// Files with less text than this are decorated synchronously by the worker
+/// (tens of milliseconds), so they appear highlighted immediately; larger
+/// ones are decorated on a separate thread after the plain diff is shown.
+const SYNC_DECORATE_BYTES: usize = 8 * 1024;
+
 impl Prepared {
     fn new(diff: FileDiff) -> Self {
         let layouts =
             std::array::from_fn(|i| view::display_rows(&diff.rows, i & 1 != 0, i & 2 != 0));
-        let width = diff
+        let line_widths: Vec<usize> = diff
             .rows
             .iter()
-            .map(|r| r.text.replace('\t', "    ").chars().count())
-            .max()
-            .unwrap_or(0);
+            .map(|r| view::display_width(&r.text))
+            .collect();
+        let width = line_widths.iter().copied().max().unwrap_or(0);
+        let functions = view::function_lines(&diff.rows);
         Self {
             diff,
             layouts,
             width,
+            line_widths,
+            functions,
+            decorations: OnceLock::new(),
+            decorating: AtomicBool::new(false),
         }
     }
+
+    fn text_bytes(&self) -> usize {
+        self.diff.rows.iter().map(|row| row.text.len() + 1).sum()
+    }
+
+    fn compute_decorations(&self, path: &std::path::Path, cancelled: &dyn Fn() -> bool) {
+        let syntax = highlight::highlight_until(path, &self.diff.rows, cancelled);
+        if cancelled() {
+            return;
+        }
+        let _ = self.decorations.set(Decorations {
+            emphasis: worddiff::emphasis(&self.diff.rows),
+            syntax,
+        });
+    }
+
+    /// Decorate on the calling thread unless that is already under way.
+    fn decorate(&self, path: &std::path::Path) {
+        if !self.decorating.swap(true, Ordering::Relaxed) {
+            self.compute_decorations(path, &|| false);
+        }
+    }
+
+    /// Decorate on a background thread unless that is already under way. The
+    /// work stops early once nothing else holds this file.
+    fn decorate_in_background(self: &Arc<Self>, path: &std::path::Path) {
+        if self.decorating.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let prepared = self.clone();
+        let path = path.to_owned();
+        thread::spawn(move || {
+            let abandoned = || Arc::strong_count(&prepared) <= 1;
+            prepared.compute_decorations(&path, &abandoned);
+        });
+    }
+}
+
+/// Changes-mode layouts with some collapsed lines revealed, for one file.
+struct Expansion {
+    prepared: std::sync::Weak<Prepared>,
+    revealed: Vec<std::ops::Range<usize>>,
+    /// Inline and side-by-side layouts.
+    layouts: [Arc<Vec<view::DisplayRow>>; 2],
+}
+
+/// Soft-wrap geometry for code text.
+#[derive(Clone, Copy)]
+struct Wrap {
+    max_width: f32,
+    line_height: f32,
 }
 
 #[derive(Clone)]
@@ -100,6 +176,7 @@ struct RefreshRequest {
     source: Option<String>,
     limit: usize,
     refs: Option<Vec<u8>>,
+    load: git::LoadOptions,
 }
 struct RefreshResult {
     comparison: Arc<Comparison>,
@@ -129,7 +206,8 @@ fn refresh(request: &RefreshRequest) -> Result<RefreshResult, String> {
         .or(request.selected.as_ref())
         .and_then(|key| find_file(&comparison, key))
         .map(|index| {
-            git::load_file(&comparison, index).map(|diff| (index, Arc::new(Prepared::new(diff))))
+            git::load_file_with(&comparison, index, request.load)
+                .map(|diff| (index, Arc::new(Prepared::new(diff))))
         })
         .transpose()?;
     Ok(RefreshResult {
@@ -152,7 +230,7 @@ enum Event {
 enum Request {
     Refresh(RefreshRequest),
     ToggleStaging(u64, std::path::PathBuf, Vec<git::ChangedFile>),
-    File(u64, usize, Arc<Comparison>),
+    File(u64, usize, Arc<Comparison>, git::LoadOptions),
     Reload {
         generation: u64,
         repo: std::path::PathBuf,
@@ -205,8 +283,89 @@ struct Viewer {
     toasts: toast::Toasts,
     /// OS theme reported by the window system (`Some(true)` = light).
     system_light: Option<bool>,
+    /// Collapsed context the user revealed in Changes mode, per file.
+    expansions: HashMap<egui::Id, Expansion>,
+    /// Cumulative visual-line offsets of the wrapped layout last shown.
+    wrap_cache: Option<(WrapKey, Arc<Vec<usize>>)>,
+    /// Top row of the code view last frame, to keep it in place when
+    /// wrapping, zoom, or the wrap width changes the row geometry.
+    code_anchor: Option<CodeAnchor>,
 }
+
+/// Identifies one wrapped layout: file, layout storage, row count, and
+/// characters per visual line.
+type WrapKey = (egui::Id, usize, usize, usize);
+
+#[derive(Clone, Copy, PartialEq)]
+struct CodeAnchor {
+    key: (egui::Id, bool, bool),
+    wrap: bool,
+    zoom: f32,
+    chars_per_line: usize,
+    row: usize,
+}
+
 impl Viewer {
+    fn load_options(&self) -> git::LoadOptions {
+        git::LoadOptions {
+            ignore_whitespace: self.settings.ignore_whitespace,
+        }
+    }
+
+    /// Discard loaded file diffs, e.g. after a diff option changed, and load
+    /// the selected file again.
+    fn reload_files(&mut self) {
+        self.generation += 1;
+        self.latest_generation
+            .store(self.generation, Ordering::Relaxed);
+        self.refresh_pending = false;
+        self.cache.clear();
+        self.requested.clear();
+        self.expansions.clear();
+    }
+
+    /// Reveal collapsed diff lines of one file in Changes mode.
+    fn reveal_lines(
+        &mut self,
+        file: egui::Id,
+        prepared: &Arc<Prepared>,
+        lines: std::ops::Range<usize>,
+    ) {
+        let current = Arc::downgrade(prepared);
+        let entry = self.expansions.entry(file).or_insert_with(|| Expansion {
+            prepared: current.clone(),
+            revealed: Vec::new(),
+            layouts: [Arc::default(), Arc::default()],
+        });
+        if !entry.prepared.ptr_eq(&current) {
+            entry.prepared = current;
+            entry.revealed.clear();
+        }
+        view::reveal(&mut entry.revealed, lines);
+        entry.layouts = [false, true].map(|split| {
+            Arc::new(view::display_rows_revealed(
+                &prepared.diff.rows,
+                split,
+                false,
+                &entry.revealed,
+            ))
+        });
+    }
+
+    /// The Changes-mode layout including revealed lines, if any.
+    fn expanded_layout(
+        &self,
+        file: egui::Id,
+        prepared: &Arc<Prepared>,
+        split: bool,
+    ) -> Option<Arc<Vec<view::DisplayRow>>> {
+        let expansion = self.expansions.get(&file)?;
+        expansion
+            .prepared
+            .ptr_eq(&Arc::downgrade(prepared))
+            .then(|| expansion.layouts[usize::from(split)].clone())
+    }
+
     fn start(options: cli::Options, settings: Settings) -> Self {
         let repo = startup_repo(options.repo, &options.target, settings.last_repo.as_deref());
         let (events_tx, events) = mpsc::channel();
@@ -264,13 +423,18 @@ impl Viewer {
                             break;
                         }
                     }
-                    Request::File(generation, index, comparison) => {
+                    Request::File(generation, index, comparison, options) => {
                         if worker_generation.load(Ordering::Relaxed) != generation {
                             continue;
                         }
-                        let result = git::load_file(&comparison, index)
+                        let result = git::load_file_with(&comparison, index, options)
                             .map(Prepared::new)
-                            .map(Arc::new);
+                            .map(|prepared| {
+                                if prepared.text_bytes() <= SYNC_DECORATE_BYTES {
+                                    prepared.decorate(&comparison.files[index].path);
+                                }
+                                Arc::new(prepared)
+                            });
                         if events_tx
                             .send(Event::File(generation, index, result))
                             .is_err()
@@ -338,6 +502,9 @@ impl Viewer {
             advance_to: None,
             toasts: toast::Toasts::default(),
             system_light: None,
+            expansions: HashMap::new(),
+            wrap_cache: None,
+            code_anchor: None,
         }
     }
 
@@ -407,6 +574,7 @@ impl Viewer {
         self.pending_scroll = None;
         self.change_cursor = None;
         self.advance_to = None;
+        self.expansions.clear();
         self.error = None;
         self.staging_error = None;
         self.history_error = None;
@@ -508,6 +676,7 @@ impl Viewer {
             source: self.history_source.clone(),
             limit: self.history_limit,
             refs: self.refs.clone(),
+            load: self.load_options(),
         };
         if self.requests.send(Request::Refresh(request)).is_ok() {
             self.refresh_pending = true;
@@ -622,9 +791,12 @@ impl Viewer {
         if let Some(index) = self.selected {
             if self.requested.insert(index) {
                 if let Some(c) = &self.comparison {
-                    let _ = self
-                        .requests
-                        .send(Request::File(self.generation, index, c.clone()));
+                    let _ = self.requests.send(Request::File(
+                        self.generation,
+                        index,
+                        c.clone(),
+                        self.load_options(),
+                    ));
                 }
             }
         }
@@ -1203,6 +1375,19 @@ fn view_controls(ui: &mut egui::Ui, viewer: &mut Viewer) {
         ui.group(|ui| {
             ui.selectable_value(&mut viewer.settings.full, false, "Changes");
             ui.selectable_value(&mut viewer.settings.full, true, "Full file");
+        });
+        ui.group(|ui| {
+            if ui
+                .toggle_value(&mut viewer.settings.ignore_whitespace, "Ignore whitespace")
+                .on_hover_text(
+                    "Treat lines that differ only in whitespace as unchanged (git diff -w)",
+                )
+                .changed()
+            {
+                viewer.reload_files();
+            }
+            ui.toggle_value(&mut viewer.settings.wrap, "Wrap lines")
+                .on_hover_text("Soft-wrap long lines instead of scrolling horizontally");
         });
     });
 }
@@ -1942,8 +2127,21 @@ fn draw(
         if prepared.diff.rows.is_empty() {
             return;
         }
+        prepared.decorate_in_background(&file.path);
+        if prepared.decorations.get().is_none() {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
         let split = viewer.settings.split;
-        let rows = &prepared.layouts[usize::from(split) + 2 * usize::from(viewer.settings.full)];
+        let wrap = viewer.settings.wrap;
+        let expanded = if viewer.settings.full {
+            None
+        } else {
+            viewer.expanded_layout(file_id(&c, index), &prepared, split)
+        };
+        let rows: &[view::DisplayRow] = match &expanded {
+            Some(rows) => rows,
+            None => &prepared.layouts[usize::from(split) + 2 * usize::from(viewer.settings.full)],
+        };
         let zoom = viewer.settings.code_zoom;
         let row_height = CODE_ROW_HEIGHT * zoom;
         let full = viewer.settings.full;
@@ -1963,9 +2161,24 @@ fn draw(
         let content_width = (prepared.width as f32 * 8.5 + 140.0) * zoom;
         let width = if split {
             ((viewport_width - SPLIT_COLUMN_GAP) / 2.0).max(0.0)
+        } else if wrap {
+            viewport_width
         } else {
             content_width.max(viewport_width)
         };
+        // When wrapping, rows have variable height: wrap at a whole number of
+        // monospace glyphs and lay rows out by cumulative visual-line offsets.
+        let wrap_geometry = wrap.then(|| {
+            let font = egui::FontId::monospace(13.0 * zoom);
+            let glyph = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'M')).max(1.0);
+            let text_width = (width - gutter_width(width, !split, zoom) - 4.0).max(glyph);
+            let chars = ((text_width / glyph).floor() as usize).max(1);
+            let geometry = Wrap {
+                max_width: (chars as f32 + 0.5) * glyph,
+                line_height: row_height,
+            };
+            (chars, geometry)
+        });
         let horizontal_offset = if split {
             let (old_heading, new_heading) = labels::column_labels(&viewer.target, &c, file);
             ui.horizontal(|ui| {
@@ -1983,35 +2196,74 @@ fn draw(
                 ui,
                 file_id(&c, index),
                 viewport_width,
-                (content_width - width).max(0.0),
+                if wrap { 0.0 } else { content_width - width }.max(0.0),
             )
         } else {
             0.0
         };
-        let scroll = if split || content_width <= viewport_width {
+        let scroll = if split || wrap || content_width <= viewport_width {
             egui::ScrollArea::vertical()
         } else {
             egui::ScrollArea::both()
         };
         let scroll_key = (file_id(&c, index), split, full);
-        let restore_offset = viewer
+        let mut restore_offset = viewer
             .pending_scroll
             .filter(|(key, _)| *key == scroll_key)
             .map(|(_, offset)| offset);
         if restore_offset.is_some() {
             viewer.pending_scroll = None;
         }
-        let pitch = row_height + ui.spacing().item_spacing.y;
+        let row_spacing = ui.spacing().item_spacing.y;
+        let chars_per_line = wrap_geometry.map_or(0, |(chars, _)| chars);
+        let wrap_offsets = wrap_geometry.map(|(chars, _)| {
+            let key = (scroll_key.0, rows.as_ptr() as usize, rows.len(), chars);
+            match &viewer.wrap_cache {
+                Some((cached, offsets)) if *cached == key => offsets.clone(),
+                _ => {
+                    let offsets =
+                        Arc::new(view::wrapped_offsets(rows, &prepared.line_widths, chars));
+                    viewer.wrap_cache = Some((key, offsets.clone()));
+                    offsets
+                }
+            }
+        });
+        // Keep the top row in place when wrapping changes the row geometry.
+        if let Some(anchor) = viewer.code_anchor.filter(|anchor| {
+            anchor.key == scroll_key
+                && (anchor.wrap || wrap)
+                && (anchor.wrap, anchor.zoom, anchor.chars_per_line) != (wrap, zoom, chars_per_line)
+        }) {
+            restore_offset = Some(code_row_top(
+                anchor.row.min(rows.len()),
+                row_height,
+                row_spacing,
+                wrap_offsets.as_deref().map(Vec::as_slice),
+            ));
+        }
+        let pitch = row_height + row_spacing;
         let viewport = ui.available_height();
-        let restore_offset = keys::take_change_jump(
+        let wrapped = wrap_offsets.as_deref().map(Vec::as_slice);
+        let row_at = |y: f32| code_row_at(y, row_height, row_spacing, wrapped);
+        let row_top =
+            |row: usize| code_row_top(row.min(rows.len()), row_height, row_spacing, wrapped);
+        let geometry: Option<keys::RowGeometry> = wrapped.map(|_| {
+            (
+                &row_at as &dyn Fn(f32) -> usize,
+                &row_top as &dyn Fn(usize) -> f32,
+            )
+        });
+        if let Some(offset) = keys::take_change_jump(
             &mut viewer,
             scroll_key,
             rows,
             &prepared.diff,
             pitch,
             viewport,
-        )
-        .or(restore_offset);
+            geometry,
+        ) {
+            restore_offset = Some(offset);
+        }
         let scroll = scroll
             .id_salt(scroll_key)
             .auto_shrink([false, false])
@@ -2021,6 +2273,30 @@ fn draw(
                 egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
             });
         let scroll = restore_code_scroll(scroll, restore_offset);
+        let wrap_line = wrap_geometry.map(|(_, geometry)| geometry);
+        let show_code = |scroll_ui: &mut egui::Ui, scroll: egui::ScrollArea| match (
+            wrap_offsets.as_deref(),
+            wrap_line,
+        ) {
+            (Some(offsets), Some(geometry)) => scroll.show_viewport(scroll_ui, |ui, viewport| {
+                render_wrapped_rows(
+                    ui, viewport, rows, offsets, split, width, &prepared, zoom, geometry,
+                )
+            }),
+            _ => scroll.show_rows(scroll_ui, row_height, rows.len(), |scroll_ui, range| {
+                render_code_rows(
+                    scroll_ui,
+                    range,
+                    rows,
+                    split,
+                    width,
+                    row_height,
+                    &prepared,
+                    horizontal_offset,
+                    zoom,
+                )
+            }),
+        };
         let output = if show_change_marks {
             let viewport_height = ui.available_height();
             ui.horizontal(|ui| {
@@ -2030,24 +2306,7 @@ fn draw(
                         egui::Layout::top_down(egui::Align::Min),
                         |scroll_ui| {
                             style_reserved_scrollbar(scroll_ui);
-                            scroll.show_rows(
-                                scroll_ui,
-                                row_height,
-                                rows.len(),
-                                |scroll_ui, range| {
-                                    render_code_rows(
-                                        scroll_ui,
-                                        range,
-                                        rows,
-                                        split,
-                                        width,
-                                        row_height,
-                                        &prepared,
-                                        horizontal_offset,
-                                        zoom,
-                                    );
-                                },
-                            )
+                            show_code(scroll_ui, scroll)
                         },
                     )
                     .inner;
@@ -2086,23 +2345,27 @@ fn draw(
             })
             .inner
         } else {
-            scroll.show_rows(ui, row_height, rows.len(), |scroll_ui, range| {
-                render_code_rows(
-                    scroll_ui,
-                    range,
-                    rows,
-                    split,
-                    width,
-                    row_height,
-                    &prepared,
-                    horizontal_offset,
-                    zoom,
-                );
-            })
+            show_code(ui, scroll)
         };
         viewer
             .scroll_offsets
             .insert(scroll_key, output.state.offset.y);
+        viewer.code_anchor = Some(CodeAnchor {
+            key: scroll_key,
+            wrap,
+            zoom,
+            chars_per_line,
+            row: code_row_at(
+                output.state.offset.y,
+                row_height,
+                row_spacing,
+                wrap_offsets.as_deref().map(Vec::as_slice),
+            ),
+        });
+        if let Some(lines) = output.inner {
+            viewer.reveal_lines(scroll_key.0, &prepared, lines);
+            ui.ctx().request_repaint();
+        }
     });
     let refresh_error = viewer
         .refresh_error
@@ -2215,59 +2478,262 @@ fn render_code_rows(
     prepared: &Prepared,
     horizontal_offset: f32,
     zoom: f32,
-) {
+) -> Option<std::ops::Range<usize>> {
     ui.set_min_width(if split {
         width * 2.0 + SPLIT_COLUMN_GAP
     } else {
         width
     });
+    let mut reveal = None;
     for row_index in range {
-        let row = &rows[row_index];
-        ui.push_id(row_index, |ui| {
-            if let Some(count) = row.gap {
-                ui.add_sized(
-                    [width, row_height],
-                    egui::Label::new(
-                        egui::RichText::new(format!("··· {count} unchanged lines ···")).weak(),
-                    )
-                    .truncate(),
-                );
-            } else if split {
-                let row_size = egui::vec2(width * 2.0 + SPLIT_COLUMN_GAP, row_height);
-                let (row_rect, _) = ui.allocate_exact_size(row_size, egui::Sense::hover());
-                let left_rect =
-                    egui::Rect::from_min_size(row_rect.min, egui::vec2(width, row_height));
-                let right_rect = egui::Rect::from_min_size(
-                    egui::pos2(row_rect.left() + width + SPLIT_COLUMN_GAP, row_rect.top()),
-                    egui::vec2(width, row_height),
-                );
-                cell(
-                    ui,
-                    &prepared.diff,
-                    row.left,
-                    false,
-                    false,
-                    left_rect,
-                    horizontal_offset,
-                    zoom,
-                );
-                cell(
-                    ui,
-                    &prepared.diff,
-                    row.right,
-                    true,
-                    false,
-                    right_rect,
-                    horizontal_offset,
-                    zoom,
-                );
-            } else {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::hover());
-                cell(ui, &prepared.diff, row.left, false, true, rect, 0.0, zoom);
-            }
-        });
+        reveal = render_code_row(
+            ui,
+            row_index,
+            rows,
+            split,
+            width,
+            row_height,
+            prepared,
+            horizontal_offset,
+            zoom,
+            None,
+        )
+        .or(reveal);
     }
+    reveal
+}
+
+/// Render soft-wrapped rows whose heights follow `offsets` (see
+/// [`view::wrapped_offsets`]), painting only those inside `viewport`.
+#[allow(clippy::too_many_arguments)]
+fn render_wrapped_rows(
+    ui: &mut egui::Ui,
+    viewport: egui::Rect,
+    rows: &[view::DisplayRow],
+    offsets: &[usize],
+    split: bool,
+    width: f32,
+    prepared: &Prepared,
+    zoom: f32,
+    wrap: Wrap,
+) -> Option<std::ops::Range<usize>> {
+    let spacing = ui.spacing().item_spacing.y;
+    let line_height = wrap.line_height;
+    let top = |row: usize| code_row_top(row, line_height, spacing, Some(offsets));
+    let row_width = if split {
+        width * 2.0 + SPLIT_COLUMN_GAP
+    } else {
+        width
+    };
+    ui.set_height((top(rows.len()) - spacing).max(0.0));
+    ui.set_min_width(row_width);
+    let origin = ui.max_rect().min;
+    let mut row_index = code_row_at(viewport.min.y, line_height, spacing, Some(offsets));
+    let mut reveal = None;
+    while row_index < rows.len() && top(row_index) < viewport.max.y {
+        let height = (offsets[row_index + 1] - offsets[row_index]) as f32 * line_height;
+        let rect = egui::Rect::from_min_size(
+            origin + egui::vec2(0.0, top(row_index)),
+            egui::vec2(row_width, height),
+        );
+        reveal = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                render_code_row(
+                    ui,
+                    row_index,
+                    rows,
+                    split,
+                    width,
+                    height,
+                    prepared,
+                    0.0,
+                    zoom,
+                    Some(wrap),
+                )
+            })
+            .inner
+            .or(reveal);
+        row_index += 1;
+    }
+    reveal
+}
+
+/// Top of `row` in the code scroll area. `offsets` are cumulative visual
+/// lines when wrapping; otherwise every row is one line tall.
+fn code_row_top(row: usize, line_height: f32, spacing: f32, offsets: Option<&[usize]>) -> f32 {
+    let lines = offsets.map_or(row, |offsets| offsets[row.min(offsets.len() - 1)]);
+    lines as f32 * line_height + row as f32 * spacing
+}
+
+/// The row at vertical position `y` of the code scroll area.
+fn code_row_at(y: f32, line_height: f32, spacing: f32, offsets: Option<&[usize]>) -> usize {
+    let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+    match offsets {
+        None => (y / (line_height + spacing).max(f32::EPSILON)) as usize,
+        Some(offsets) => {
+            let rows = offsets.len().saturating_sub(1);
+            // First row whose bottom edge lies below `y`.
+            let (mut low, mut high) = (0, rows);
+            while low < high {
+                let middle = (low + high) / 2;
+                if code_row_top(middle + 1, line_height, spacing, Some(offsets)) <= y {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        }
+    }
+}
+
+/// Lines revealed per click by the partial-expansion controls of a gap.
+const GAP_STEP: usize = 20;
+
+/// Render a collapsed-context row. Returns the diff lines to reveal when the
+/// row or one of its partial-expansion buttons was clicked.
+#[allow(clippy::too_many_arguments)]
+fn gap_row(
+    ui: &mut egui::Ui,
+    rows: &[view::DisplayRow],
+    row_index: usize,
+    count: usize,
+    row_width: f32,
+    row_height: f32,
+    prepared: &Prepared,
+    zoom: f32,
+) -> Option<std::ops::Range<usize>> {
+    let total = prepared.diff.rows.len();
+    let hidden = view::gap_lines(rows, row_index, total);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(row_width, row_height), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Click to show {count} hidden lines"));
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let font = egui::FontId::new(body.size * zoom, body.family);
+    let mut text = format!("··· {count} unchanged lines ···");
+    let context = (hidden.end < total)
+        .then(|| view::function_context(&prepared.diff.rows, &prepared.functions, hidden.end))
+        .flatten();
+    if let Some(context) = context {
+        text.push_str("   ");
+        text.push_str(context);
+    }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let text_rect = painter.text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font.clone(),
+        ui.visuals().weak_text_color(),
+    );
+    let mut reveal = response.clicked().then(|| hidden.clone());
+    if count > 2 * GAP_STEP {
+        let mut x = text_rect.right() + 12.0;
+        for (label, hover, lines, available) in [
+            (
+                format!("↓ {GAP_STEP}"),
+                "Show more lines below the previous change",
+                hidden.start..hidden.start + GAP_STEP,
+                hidden.start > 0,
+            ),
+            (
+                format!("↑ {GAP_STEP}"),
+                "Show more lines above the next change",
+                hidden.end - GAP_STEP..hidden.end,
+                hidden.end < total,
+            ),
+        ] {
+            if !available {
+                continue;
+            }
+            let button_rect = egui::Rect::from_min_size(
+                egui::pos2(x, rect.top()),
+                egui::vec2(42.0 * zoom, row_height),
+            );
+            if ui
+                .put(
+                    button_rect,
+                    egui::Button::new(egui::RichText::new(label).font(font.clone())).small(),
+                )
+                .on_hover_text(hover)
+                .clicked()
+            {
+                reveal = Some(lines);
+            }
+            x = button_rect.right() + 4.0;
+        }
+    }
+    reveal
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_code_row(
+    ui: &mut egui::Ui,
+    row_index: usize,
+    rows: &[view::DisplayRow],
+    split: bool,
+    width: f32,
+    row_height: f32,
+    prepared: &Prepared,
+    horizontal_offset: f32,
+    zoom: f32,
+    wrap: Option<Wrap>,
+) -> Option<std::ops::Range<usize>> {
+    let row = &rows[row_index];
+    ui.push_id(row_index, |ui| {
+        if let Some(count) = row.gap {
+            let row_width = if split {
+                width * 2.0 + SPLIT_COLUMN_GAP
+            } else {
+                width
+            };
+            return gap_row(
+                ui, rows, row_index, count, row_width, row_height, prepared, zoom,
+            );
+        } else if split {
+            let row_size = egui::vec2(width * 2.0 + SPLIT_COLUMN_GAP, row_height);
+            let (row_rect, _) = ui.allocate_exact_size(row_size, egui::Sense::hover());
+            let left_rect = egui::Rect::from_min_size(row_rect.min, egui::vec2(width, row_height));
+            let right_rect = egui::Rect::from_min_size(
+                egui::pos2(row_rect.left() + width + SPLIT_COLUMN_GAP, row_rect.top()),
+                egui::vec2(width, row_height),
+            );
+            cell(
+                ui,
+                prepared,
+                row.left,
+                false,
+                false,
+                left_rect,
+                horizontal_offset,
+                zoom,
+                wrap,
+            );
+            cell(
+                ui,
+                prepared,
+                row.right,
+                true,
+                false,
+                right_rect,
+                horizontal_offset,
+                zoom,
+                wrap,
+            );
+        } else {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::hover());
+            cell(ui, prepared, row.left, false, true, rect, 0.0, zoom, wrap);
+        }
+        None
+    })
+    .inner
 }
 
 fn paint_change_overview(
@@ -2348,20 +2814,108 @@ fn restore_code_scroll(scroll: egui::ScrollArea, offset: Option<f32>) -> egui::S
     }
 }
 
+/// Width of the line-number gutter at the start of a code cell.
+fn gutter_width(cell_width: f32, inline: bool, zoom: f32) -> f32 {
+    if inline {
+        120.0 * zoom
+    } else {
+        (70.0 * zoom).min(cell_width * 0.6)
+    }
+}
+
+/// Stronger background for the changed words of a paired line.
+fn emphasis_background(kind: LineKind, dark_mode: bool) -> egui::Color32 {
+    match (kind, dark_mode) {
+        (LineKind::Added, true) => egui::Color32::from_rgb(45, 108, 72),
+        (LineKind::Added, false) => egui::Color32::from_rgb(160, 228, 180),
+        (LineKind::Removed, true) => egui::Color32::from_rgb(122, 48, 59),
+        (LineKind::Removed, false) => egui::Color32::from_rgb(246, 176, 183),
+        _ => egui::Color32::TRANSPARENT,
+    }
+}
+
+/// Lay out one code line with syntax colors and intra-line emphasis. Byte
+/// ranges refer to the original text; tabs display as four spaces.
+#[allow(clippy::too_many_arguments)]
+fn code_job(
+    text: &str,
+    syntax: &[highlight::Span],
+    emphasis: &[std::ops::Range<usize>],
+    font: egui::FontId,
+    plain: egui::Color32,
+    strong: egui::Color32,
+    dark_mode: bool,
+    wrap: Option<Wrap>,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    match wrap {
+        Some(wrap) => {
+            job.wrap.max_width = wrap.max_width;
+            job.wrap.break_anywhere = true;
+        }
+        None => job.wrap.max_width = f32::INFINITY,
+    }
+    let mut cuts: Vec<usize> = syntax
+        .iter()
+        .map(|span| span.end)
+        .chain(emphasis.iter().flat_map(|range| [range.start, range.end]))
+        .filter(|&cut| cut > 0 && cut < text.len() && text.is_char_boundary(cut))
+        .collect();
+    cuts.push(text.len());
+    cuts.sort_unstable();
+    cuts.dedup();
+    let (mut start, mut span, mut changed) = (0, 0, 0);
+    for end in cuts {
+        if end <= start {
+            continue;
+        }
+        while span < syntax.len() && syntax[span].end <= start {
+            span += 1;
+        }
+        while changed < emphasis.len() && emphasis[changed].end <= start {
+            changed += 1;
+        }
+        let color = syntax
+            .get(span)
+            .map_or(plain, |span| if dark_mode { span.dark } else { span.light });
+        let emphasized = emphasis
+            .get(changed)
+            .is_some_and(|range| range.start <= start);
+        job.append(
+            &text[start..end].replace('\t', "    "),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color,
+                background: if emphasized {
+                    strong
+                } else {
+                    egui::Color32::TRANSPARENT
+                },
+                line_height: wrap.map(|wrap| wrap.line_height),
+                ..Default::default()
+            },
+        );
+        start = end;
+    }
+    job
+}
+
 fn cell(
     ui: &mut egui::Ui,
-    diff: &FileDiff,
+    prepared: &Prepared,
     index: Option<usize>,
     right: bool,
     inline: bool,
     rect: egui::Rect,
     horizontal_offset: f32,
     zoom: f32,
+    wrap: Option<Wrap>,
 ) {
     let Some(index) = index else {
         return;
     };
-    let row = &diff.rows[index];
+    let row = &prepared.diff.rows[index];
     let dark_mode = ui.visuals().dark_mode;
     let (background, foreground, prefix) = match row.kind {
         LineKind::Added if dark_mode => (
@@ -2414,12 +2968,9 @@ fn cell(
     } else {
         egui::Color32::from_gray(120)
     };
-    let gutter_width = if inline {
-        120.0 * zoom
-    } else {
-        (70.0 * zoom).min(rect.width() * 0.6)
-    };
-    let center = rect.center().y;
+    let gutter_width = gutter_width(rect.width(), inline, zoom);
+    // Wrapped rows keep their line numbers beside the first visual line.
+    let center = wrap.map_or(rect.center().y, |wrap| rect.top() + wrap.line_height / 2.0);
     if inline {
         ui.painter().text(
             egui::pos2(rect.left() + 42.0 * zoom, center),
@@ -2463,20 +3014,32 @@ fn cell(
     let mut text_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(text_rect.translate(egui::vec2(-horizontal_offset, 0.0)))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            .layout(if wrap.is_some() {
+                egui::Layout::top_down(egui::Align::Min)
+            } else {
+                egui::Layout::left_to_right(egui::Align::Center)
+            }),
     );
     text_ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
-    text_ui.add(
-        egui::Label::new(
-            egui::RichText::new(row.text.replace('\t', "    "))
-                .monospace()
-                .size(13.0 * zoom)
-                .color(foreground),
-        )
-        .halign(egui::Align::LEFT)
-        .wrap_mode(egui::TextWrapMode::Extend)
-        .selectable(true),
+    let decorations = prepared.decorations.get();
+    let syntax = decorations
+        .and_then(|d| d.syntax.get(index))
+        .map_or(&[][..], Vec::as_slice);
+    let emphasis = decorations
+        .and_then(|d| d.emphasis.get(&index))
+        .map_or(&[][..], Vec::as_slice);
+    let job = code_job(
+        &row.text,
+        syntax,
+        emphasis,
+        font,
+        foreground,
+        emphasis_background(row.kind, dark_mode),
+        dark_mode,
+        wrap,
     );
+    let galley = text_ui.painter().layout_job(job);
+    text_ui.add(egui::Label::new(galley).selectable(true));
 }
 
 #[cfg(test)]
@@ -2826,6 +3389,7 @@ mod refresh_tests {
                 source: None,
                 limit: 100,
                 refs: None,
+                load: git::LoadOptions::default(),
             }
         }
     }
@@ -3345,5 +3909,254 @@ mod header_tests {
             viewer.comparison_line().as_deref(),
             Some("HEAD → Working tree")
         );
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    fn diff(lines: &[(LineKind, &str)]) -> FileDiff {
+        FileDiff {
+            rows: lines
+                .iter()
+                .map(|(kind, text)| git::DiffLine {
+                    old: None,
+                    new: None,
+                    text: (*text).into(),
+                    kind: *kind,
+                })
+                .collect(),
+            summary: None,
+        }
+    }
+
+    fn gapped() -> Arc<Prepared> {
+        let mut lines = vec![(LineKind::Context, "fn context() {"); 1];
+        lines.extend(vec![(LineKind::Context, "    same();"); 60]);
+        lines.push((LineKind::Removed, "    let value = 1;"));
+        lines.push((LineKind::Added, "    let value = 2;\tdone"));
+        lines.extend(vec![(LineKind::Context, "    tail();"); 60]);
+        Arc::new(Prepared::new(diff(&lines)))
+    }
+
+    #[test]
+    fn code_job_expands_tabs_and_marks_syntax_and_changed_words() {
+        let red = egui::Color32::RED;
+        let syntax = [
+            highlight::Span {
+                end: 3,
+                dark: red,
+                light: egui::Color32::BLUE,
+            },
+            highlight::Span {
+                end: 8,
+                dark: egui::Color32::GREEN,
+                light: egui::Color32::GREEN,
+            },
+        ];
+        let strong = egui::Color32::YELLOW;
+        let job = code_job(
+            "let\tx = 1",
+            &syntax,
+            &[4..5],
+            egui::FontId::monospace(13.0),
+            egui::Color32::WHITE,
+            strong,
+            true,
+            None,
+        );
+        assert_eq!(job.text, "let    x = 1");
+        let sections: Vec<_> = job
+            .sections
+            .iter()
+            .map(|s| {
+                (
+                    &job.text[s.byte_range.clone()],
+                    s.format.color,
+                    s.format.background == strong,
+                )
+            })
+            .collect();
+        assert_eq!(
+            sections,
+            vec![
+                ("let", red, false),
+                ("    ", egui::Color32::GREEN, false),
+                ("x", egui::Color32::GREEN, true),
+                (" = ", egui::Color32::GREEN, false),
+                ("1", egui::Color32::WHITE, false),
+            ]
+        );
+        assert!(job.wrap.max_width.is_infinite());
+    }
+
+    #[test]
+    fn soft_wrapping_matches_the_precomputed_visual_line_count() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for zoom in [0.5, 1.0, 1.7] {
+                    let font = egui::FontId::monospace(13.0 * zoom);
+                    let glyph = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'M'));
+                    for (text, chars) in [
+                        ("x".repeat(25), 8),
+                        ("\tfn wrapped(a, b) { a + b }".to_owned(), 7),
+                        ("short".to_owned(), 40),
+                        (String::new(), 3),
+                        ("y".repeat(24), 8),
+                    ] {
+                        let wrap = Wrap {
+                            max_width: (chars as f32 + 0.5) * glyph,
+                            line_height: 16.0 * zoom,
+                        };
+                        let job = code_job(
+                            &text,
+                            &[],
+                            &[],
+                            font.clone(),
+                            egui::Color32::WHITE,
+                            egui::Color32::WHITE,
+                            true,
+                            Some(wrap),
+                        );
+                        let galley = ui.painter().layout_job(job);
+                        let lines = view::visual_lines(view::display_width(&text), chars);
+                        assert_eq!(galley.rows.len(), lines, "{text:?} at zoom {zoom}");
+                        if !text.is_empty() {
+                            let height = lines as f32 * 16.0 * zoom;
+                            // egui rounds each text row to whole pixels.
+                            assert!((galley.size().y - height).abs() <= lines as f32, "{text:?}");
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn wrapped_row_positions_round_trip() {
+        let offsets = [0, 1, 4, 5];
+        for row in 0..3 {
+            let top = code_row_top(row, 16.0, 3.0, Some(&offsets));
+            assert_eq!(code_row_at(top, 16.0, 3.0, Some(&offsets)), row);
+            assert_eq!(code_row_at(top + 15.0, 16.0, 3.0, Some(&offsets)), row);
+        }
+        assert_eq!(code_row_top(2, 16.0, 3.0, Some(&offsets)), 4.0 * 16.0 + 6.0);
+        assert_eq!(code_row_at(1e9, 16.0, 3.0, Some(&offsets)), 3);
+        assert_eq!(code_row_at(38.0, 16.0, 3.0, None), 2);
+        assert_eq!(code_row_at(f32::NAN, 16.0, 3.0, None), 0);
+    }
+
+    #[test]
+    fn revealing_gap_lines_rebuilds_only_that_files_layouts() {
+        let (mut viewer, _requests) = {
+            let c = Arc::new(Comparison {
+                repo: "/repo".into(),
+                old: String::new(),
+                new: String::new(),
+                label: String::new(),
+                working_tree: true,
+                files: Vec::new(),
+            });
+            let mut viewer = Viewer::start(
+                cli::Options {
+                    repo: Some(c.repo.clone()),
+                    target: git::Target::Worktree,
+                },
+                Settings::default(),
+            );
+            let (tx, rx) = mpsc::channel();
+            viewer.requests = tx;
+            viewer.comparison = Some(c);
+            (viewer, rx)
+        };
+        let prepared = gapped();
+        let file = egui::Id::new("file");
+        assert!(viewer.expanded_layout(file, &prepared, false).is_none());
+        let rows = &prepared.layouts[0];
+        let gap = rows.iter().position(|r| r.gap.is_some()).unwrap();
+        let hidden = view::gap_lines(rows, gap, prepared.diff.rows.len());
+        assert_eq!(hidden, 0..58);
+        viewer.reveal_lines(file, &prepared, hidden.end - GAP_STEP..hidden.end);
+        for split in [false, true] {
+            let expanded = viewer.expanded_layout(file, &prepared, split).unwrap();
+            assert_eq!(
+                expanded.len(),
+                prepared.layouts[usize::from(split)].len() + 20
+            );
+            assert_eq!(expanded[gap].gap, Some(38));
+        }
+        // A reloaded diff starts collapsed again.
+        let reloaded = gapped();
+        assert!(viewer.expanded_layout(file, &reloaded, false).is_none());
+        viewer.reveal_lines(file, &reloaded, 0..58);
+        assert_eq!(
+            viewer.expanded_layout(file, &reloaded, false).unwrap()[0].left,
+            Some(0)
+        );
+        let generation = viewer.generation;
+        viewer.cache.insert(0, Ok(reloaded));
+        viewer.reload_files();
+        assert!(viewer.generation > generation);
+        assert!(viewer.cache.is_empty() && viewer.expansions.is_empty());
+    }
+
+    #[test]
+    fn decorations_combine_word_diff_and_syntax() {
+        let prepared = gapped();
+        prepared.decorate(std::path::Path::new("lib.rs"));
+        let decorations = prepared.decorations.get().unwrap();
+        let old = std::ops::Range { start: 16, end: 17 };
+        assert_eq!(decorations.emphasis.get(&61), Some(&vec![old.clone()]));
+        assert_eq!(decorations.emphasis.get(&62), Some(&vec![old, 18..23]));
+        assert!(decorations.syntax[62].len() > 2);
+        assert_eq!(
+            view::function_context(&prepared.diff.rows, &prepared.functions, 58),
+            Some("fn context() {")
+        );
+    }
+
+    #[test]
+    fn code_rows_render_in_every_mode_without_panicking() {
+        let prepared = gapped();
+        prepared.decorate(std::path::Path::new("lib.rs"));
+        let ctx = egui::Context::default();
+        for (split, wrap) in [(false, false), (true, false), (false, true), (true, true)] {
+            let rows = &prepared.layouts[usize::from(split)];
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300.0, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let scroll = egui::ScrollArea::vertical();
+                        if wrap {
+                            let offsets = view::wrapped_offsets(rows, &prepared.line_widths, 8);
+                            let geometry = Wrap {
+                                max_width: 64.0,
+                                line_height: 16.0,
+                            };
+                            scroll.show_viewport(ui, |ui, viewport| {
+                                render_wrapped_rows(
+                                    ui, viewport, rows, &offsets, split, 140.0, &prepared, 1.0,
+                                    geometry,
+                                )
+                            });
+                        } else {
+                            scroll.show_rows(ui, 16.0, rows.len(), |ui, range| {
+                                render_code_rows(
+                                    ui, range, rows, split, 140.0, 16.0, &prepared, 0.0, 1.0,
+                                )
+                            });
+                        }
+                    });
+                },
+            );
+        }
     }
 }

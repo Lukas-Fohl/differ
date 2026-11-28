@@ -52,6 +52,8 @@ pub struct Settings {
     pub theme: Theme,
     pub code_zoom: f32,
     pub sidebar_width: f32,
+    pub ignore_whitespace: bool,
+    pub wrap: bool,
     pub last_repo: Option<PathBuf>,
     /// Show changed files as a flat list of full paths instead of a folder tree.
     pub flat_list: bool,
@@ -67,6 +69,8 @@ impl Default for Settings {
             theme: Theme::System,
             code_zoom: 1.0,
             sidebar_width: 244.0,
+            ignore_whitespace: false,
+            wrap: false,
             last_repo: None,
             flat_list: false,
             recent_repos: Vec::new(),
@@ -138,6 +142,10 @@ impl Settings {
                     settings.sidebar_width =
                         bounded(value, settings.sidebar_width, SIDEBAR_MIN, SIDEBAR_MAX)
                 }
+                "ignore_whitespace" => {
+                    settings.ignore_whitespace = value.parse().unwrap_or(settings.ignore_whitespace)
+                }
+                "wrap" => settings.wrap = value.parse().unwrap_or(settings.wrap),
                 _ => {}
             }
         }
@@ -172,14 +180,16 @@ impl Settings {
         let result = (|| {
             write!(
                 output,
-                "differ-settings-v1\nsplit={}\nfull={}\ntheme={}\nlight={}\nzoom={}\nsidebar_width={}\nflat_list={}\n\n",
+                "differ-settings-v1\nsplit={}\nfull={}\ntheme={}\nlight={}\nzoom={}\nsidebar_width={}\nflat_list={}\nignore_whitespace={}\nwrap={}\n\n",
                 self.split,
                 self.full,
                 self.theme.name(),
                 self.theme == Theme::Light,
                 self.code_zoom,
                 self.sidebar_width,
-                self.flat_list
+                self.flat_list,
+                self.ignore_whitespace,
+                self.wrap
             )?;
             if let Some(repo) = &self.last_repo {
                 output.write_all(&path_bytes(repo))?;
@@ -246,6 +256,8 @@ mod tests {
             theme: Theme::Light,
             code_zoom: 1.3,
             sidebar_width: 300.0,
+            ignore_whitespace: true,
+            wrap: true,
             last_repo: Some(directory.join("project with spaces")),
             flat_list: true,
             recent_repos: vec![
@@ -341,5 +353,19 @@ mod tests {
             settings.recent_repos,
             ["/one", "/two"].map(PathBuf::from).to_vec()
         );
+    }
+
+    #[test]
+    fn older_settings_files_default_the_newer_view_options() {
+        let settings = Settings::decode(
+            b"differ-settings-v1\nsplit=true\nfull=false\nlight=true\nzoom=1.2\nsidebar_width=250\n\n/repo",
+        );
+        assert!(settings.split && settings.theme == Theme::Light);
+        assert!(!settings.ignore_whitespace);
+        assert!(!settings.wrap);
+        let settings =
+            Settings::decode(b"differ-settings-v1\nwrap=true\nignore_whitespace=nope\n\n");
+        assert!(settings.wrap);
+        assert!(!settings.ignore_whitespace);
     }
 }

@@ -6,3 +6,4 @@ pub mod overview;
 pub mod patch;
 pub mod projects;
 pub mod view;
+pub mod worddiff;
