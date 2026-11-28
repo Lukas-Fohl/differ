@@ -133,14 +133,26 @@ pub struct Comparison {
     pub files: Vec<ChangedFile>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangedFile {
     pub path: PathBuf,
     pub old_path: PathBuf,
     pub status: String,
     pub untracked: bool,
     pub staged: bool,
+    /// Added/removed line counts, when Git (or the untracked file) provides them cheaply.
+    pub stat: Option<DiffStat>,
 }
+
+/// Per-file change size as reported by `git diff --numstat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffStat {
+    Lines { added: u32, removed: u32 },
+    Binary,
+}
+
+/// Untracked files larger than this are listed without a line count.
+const UNTRACKED_STAT_LIMIT: u64 = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDiff {
@@ -293,6 +305,7 @@ fn changed_files(
                 status,
                 untracked: false,
                 staged,
+                stat: None,
             });
         } else {
             if i >= fields.len() {
@@ -306,10 +319,88 @@ fn changed_files(
                 status,
                 untracked: false,
                 staged,
+                stat: None,
             });
         }
     }
+    let stats = numstat(repo, old, new, staged)?;
+    for file in &mut files {
+        file.stat = stats.get(&file.path).copied();
+    }
     Ok(files)
+}
+
+fn numstat(
+    repo: &Path,
+    old: Option<&str>,
+    new: Option<&str>,
+    staged: bool,
+) -> Result<std::collections::HashMap<PathBuf, DiffStat>, String> {
+    let mut args = vec![
+        arg("diff"),
+        arg("--numstat"),
+        arg("-z"),
+        arg("--find-renames"),
+    ];
+    args.extend(diff_flags());
+    if staged {
+        args.push(arg("--cached"));
+    }
+    if let (Some(old), Some(new)) = (old, new) {
+        args.extend([arg(old), arg(new)]);
+    }
+    args.push(arg("--"));
+    parse_numstat(&checked(repo, &args)?)
+}
+
+/// Parse `git diff --numstat -z`, keyed by the new path of each entry.
+fn parse_numstat(raw: &[u8]) -> Result<std::collections::HashMap<PathBuf, DiffStat>, String> {
+    let fields: Vec<&[u8]> = nul_fields(raw).collect();
+    let mut stats = std::collections::HashMap::new();
+    let mut i = 0;
+    while i < fields.len() {
+        let mut parts = fields[i].splitn(3, |b| *b == b'\t');
+        i += 1;
+        let (Some(added), Some(removed), Some(mut path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err("malformed NUL-delimited numstat from git".into());
+        };
+        if path.is_empty() {
+            // Renames and copies: an empty path, then the old and new paths.
+            if i + 1 >= fields.len() {
+                return Err("malformed NUL-delimited rename numstat from git".into());
+            }
+            path = fields[i + 1];
+            i += 2;
+        }
+        let count = |bytes: &[u8]| std::str::from_utf8(bytes).ok()?.parse::<u32>().ok();
+        let stat = match (count(added), count(removed)) {
+            (Some(added), Some(removed)) => DiffStat::Lines { added, removed },
+            _ if added == b"-" && removed == b"-" => DiffStat::Binary,
+            _ => return Err("malformed line counts in numstat from git".into()),
+        };
+        stats.insert(path_from_bytes(path), stat);
+    }
+    Ok(stats)
+}
+
+/// Count lines of a small regular untracked file; larger files and symlinks have no count.
+fn untracked_stat(path: &Path) -> Option<DiffStat> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > UNTRACKED_STAT_LIMIT {
+        return None;
+    }
+    let content = std::fs::read(path).ok()?;
+    if content.contains(&0) {
+        return Some(DiffStat::Binary);
+    }
+    let newlines = content.iter().filter(|b| **b == b'\n').count();
+    let partial = usize::from(!content.is_empty() && !content.ends_with(b"\n"));
+    Some(DiffStat::Lines {
+        added: u32::try_from(newlines + partial).unwrap_or(u32::MAX),
+        removed: 0,
+    })
 }
 
 fn untracked_files(repo: &Path) -> Result<Vec<ChangedFile>, String> {
@@ -326,6 +417,7 @@ fn untracked_files(repo: &Path) -> Result<Vec<ChangedFile>, String> {
         .map(|path| {
             let path = path_from_bytes(path);
             ChangedFile {
+                stat: untracked_stat(&repo.join(&path)),
                 path: path.clone(),
                 old_path: path,
                 status: "A".to_owned(),
@@ -1200,6 +1292,60 @@ mod tests {
                 .contains("Binary file contents")
         );
         assert!(binary_same.rows.is_empty());
+    }
+
+    #[test]
+    fn parses_numstat_lines_binary_and_renames() {
+        let stats =
+            parse_numstat(b"3\t1\tsrc/a b.rs\0-\t-\timage.png\x002\t0\t\0old\tname\0new\tname\0")
+                .unwrap();
+        assert_eq!(
+            stats[&PathBuf::from("src/a b.rs")],
+            DiffStat::Lines {
+                added: 3,
+                removed: 1
+            }
+        );
+        assert_eq!(stats[&PathBuf::from("image.png")], DiffStat::Binary);
+        assert_eq!(
+            stats[&PathBuf::from("new\tname")],
+            DiffStat::Lines {
+                added: 2,
+                removed: 0
+            }
+        );
+        assert!(!stats.contains_key(&PathBuf::from("old\tname")));
+        assert!(parse_numstat(b"").unwrap().is_empty());
+        assert!(parse_numstat(b"x\ty\tfile\0").is_err());
+        assert!(parse_numstat(b"1\t1\t\0only-old\0").is_err());
+    }
+
+    #[test]
+    fn worktree_files_carry_line_counts_per_section() {
+        let r = Repo::new();
+        fs::write(r.0.join("file"), "one\ntwo\nthree\n").unwrap();
+        fs::write(r.0.join("binary"), [0u8, 1, 2]).unwrap();
+        fs::write(r.0.join("before"), "same\nlines\n").unwrap();
+        r.commit("base");
+        fs::write(r.0.join("file"), "one\n2\nthree\nfour\n").unwrap();
+        r.run(&["add", "file"]);
+        fs::write(r.0.join("file"), "one\nthree\nfour\n").unwrap();
+        fs::write(r.0.join("binary"), [0u8, 9, 9, 9]).unwrap();
+        r.run(&["mv", "before", "after"]);
+        fs::write(r.0.join("untracked"), "a\nb\nno newline").unwrap();
+        fs::write(r.0.join("untracked binary"), [0u8, 1]).unwrap();
+        let stat = |path: &str, staged: bool| entry(&r, path, staged).stat;
+        let lines = |added, removed| Some(DiffStat::Lines { added, removed });
+        assert_eq!(stat("file", true), lines(2, 1));
+        assert_eq!(stat("file", false), lines(0, 1));
+        assert_eq!(stat("binary", false), Some(DiffStat::Binary));
+        assert_eq!(stat("after", true), lines(0, 0));
+        assert_eq!(stat("untracked", false), lines(3, 0));
+        assert_eq!(stat("untracked binary", false), Some(DiffStat::Binary));
+        let commit = r.commit("next");
+        let c = compare(&r.0, Target::Commit(commit)).unwrap();
+        let file = c.files.iter().find(|f| f.path == Path::new("file"));
+        assert_eq!(file.unwrap().stat, lines(1, 1));
     }
 
     #[test]

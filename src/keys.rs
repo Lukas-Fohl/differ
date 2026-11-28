@@ -267,7 +267,7 @@ pub fn handle_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
         return;
     };
     if up || down {
-        let next = step_file(&file_order(&c), viewer.selected, down);
+        let next = step_file(&viewer.sidebar_order(), viewer.selected, down);
         select_by_keyboard(ctx, viewer, next);
     }
     if tab {
@@ -346,6 +346,7 @@ mod tests {
             status: "M".into(),
             untracked: false,
             staged,
+            stat: None,
         }
     }
 

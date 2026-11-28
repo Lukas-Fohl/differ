@@ -1,5 +1,6 @@
 mod keys;
 mod settings;
+mod sidebar;
 
 use bevy::prelude::*;
 use bevy::winit::WinitSettings;
@@ -10,9 +11,9 @@ use differ::{
     view,
 };
 use settings::Settings;
+use sidebar::Tree;
 use std::{
-    collections::{BTreeMap, HashMap},
-    ffi::OsString,
+    collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, mpsc},
     thread,
@@ -161,117 +162,6 @@ enum Request {
     },
 }
 
-#[derive(Default)]
-struct Tree {
-    directories: BTreeMap<OsString, Tree>,
-    files: Vec<(OsString, usize)>,
-}
-impl Tree {
-    fn new(c: &Comparison, staged: bool) -> Self {
-        let mut root = Self::default();
-        for (index, file) in c
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| file.staged == staged)
-        {
-            let parts: Vec<_> = file
-                .path
-                .components()
-                .map(|c| c.as_os_str().to_owned())
-                .collect();
-            let mut node = &mut root;
-            for part in &parts[..parts.len().saturating_sub(1)] {
-                node = node.directories.entry(part.clone()).or_default();
-            }
-            if let Some(name) = parts.last() {
-                node.files.push((name.clone(), index));
-            }
-        }
-        root
-    }
-    fn file_indices(&self) -> Vec<usize> {
-        let mut indices: Vec<_> = self.files.iter().map(|(_, index)| *index).collect();
-        for tree in self.directories.values() {
-            indices.extend(tree.file_indices());
-        }
-        indices
-    }
-
-    fn show(
-        &self,
-        ui: &mut egui::Ui,
-        c: &Comparison,
-        selected: &mut Option<usize>,
-        action: &mut Option<Vec<usize>>,
-        busy: bool,
-    ) {
-        for (name, tree) in &self.directories {
-            let response = egui::CollapsingHeader::new(name.to_string_lossy())
-                .id_salt((&c.repo, name))
-                .default_open(true)
-                .show(ui, |ui| tree.show(ui, c, selected, action, busy));
-            if c.working_tree {
-                let indices = tree.file_indices();
-                let conflicted = indices.iter().any(|&i| c.files[i].status == "U");
-                let staged = indices.first().is_some_and(|&i| c.files[i].staged);
-                let header = response.header_response.on_hover_text(if conflicted {
-                    "Resolve merge conflicts in this directory before staging or unstaging"
-                } else if staged {
-                    "Double-click to unstage all changed files in this directory"
-                } else {
-                    "Double-click to stage all changed files in this directory"
-                });
-                if header.double_clicked() && !busy && !conflicted {
-                    *action = Some(indices);
-                }
-            }
-        }
-        for (name, index) in &self.files {
-            let file = &c.files[*index];
-            let status = file.status.chars().next().unwrap_or('M');
-            let mut label = egui::text::LayoutJob::default();
-            let font = egui::TextStyle::Button.resolve(ui.style());
-            label.append(
-                &format!("{status}  "),
-                0.0,
-                egui::TextFormat::simple(
-                    font.clone(),
-                    status_color(status, ui.visuals().dark_mode),
-                ),
-            );
-            label.append(
-                &name.to_string_lossy(),
-                0.0,
-                egui::TextFormat::simple(font, ui.visuals().text_color()),
-            );
-            let response = ui
-                .add(
-                    egui::Button::selectable(*selected == Some(*index), label)
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                )
-                .on_hover_text(file.path.to_string_lossy());
-            keys::reveal_if_requested(&response, *selected == Some(*index));
-            if response.clicked() {
-                *selected = Some(*index);
-            }
-            if c.working_tree {
-                let conflicted = file.status == "U";
-                let response = response.on_hover_text(if conflicted {
-                    "Resolve merge conflicts before staging or unstaging"
-                } else if file.staged {
-                    "Double-click to unstage this file"
-                } else {
-                    "Double-click to stage this entire file"
-                });
-                if response.double_clicked() && !busy && !conflicted {
-                    *action = Some(vec![*index]);
-                }
-            }
-        }
-    }
-}
-
 struct Viewer {
     events: mpsc::Receiver<Event>,
     requests: mpsc::Sender<Request>,
@@ -284,6 +174,8 @@ struct Viewer {
     history_limit: usize,
     branch_filter: String,
     commit_filter: String,
+    file_filter: String,
+    sidebar_error: Option<String>,
     loading: bool,
     refresh_pending: bool,
     refresh_error: Option<String>,
@@ -414,6 +306,8 @@ impl Viewer {
             history_limit: 100,
             branch_filter: String::new(),
             commit_filter: String::new(),
+            file_filter: String::new(),
+            sidebar_error: None,
             loading: true,
             refresh_pending: false,
             refresh_error: None,
@@ -1101,6 +995,8 @@ fn project_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
                 if let Some(repo) = repo_to_open {
                     viewer.branch_filter.clear();
                     viewer.commit_filter.clear();
+                    viewer.file_filter.clear();
+                    viewer.sidebar_error = None;
                     viewer.repo = repo;
                     viewer.target = git::Target::Worktree;
                     viewer.history_source = None;
@@ -1472,64 +1368,7 @@ fn draw(
             .show(ctx, |ui| {
                 frame.show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("CHANGES").small().strong().weak());
-                        ui.weak(c.files.len().to_string());
-                        if viewer.staging_in_progress() {
-                            ui.spinner().on_hover_text("Updating staging area…");
-                        }
-                    });
-                    ui.add_space(8.0);
-                    if let Some(error) = &viewer.refresh_error {
-                        ui.colored_label(error_color, format!("Auto-refresh failed: {error}"));
-                    }
-                    if let Some(error) = &viewer.staging_error {
-                        ui.colored_label(error_color, error);
-                    }
-                    let mut selected = viewer.selected;
-                    let mut action = None;
-                    egui::ScrollArea::both()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if c.working_tree {
-                                for staged in [true, false] {
-                                    let count =
-                                        c.files.iter().filter(|f| f.staged == staged).count();
-                                    ui.push_id(staged, |ui| {
-                                        egui::CollapsingHeader::new(format!(
-                                            "{} · {count}",
-                                            if staged { "Staged" } else { "Unstaged" }
-                                        ))
-                                        .id_salt(("staging_section", staged))
-                                        .default_open(true)
-                                        .show(ui, |ui| {
-                                            let tree = if staged {
-                                                &viewer.staged_tree
-                                            } else {
-                                                &viewer.tree
-                                            };
-                                            tree.show(
-                                                ui,
-                                                &c,
-                                                &mut selected,
-                                                &mut action,
-                                                viewer.staging_in_progress()
-                                                    || viewer.refresh_error.is_some(),
-                                            );
-                                        });
-                                    });
-                                }
-                            } else {
-                                viewer.tree.show(ui, &c, &mut selected, &mut action, true);
-                            }
-                        });
-                    if let Some(index) = action {
-                        viewer.toggle_staging(&index);
-                    }
-                    if viewer.selected != selected {
-                        ctx.request_repaint();
-                    }
-                    viewer.selected = selected;
+                    sidebar::panel(ui, &mut viewer, &c, error_color);
                 });
             });
         let divider = sidebar_divider(ctx);
@@ -2430,39 +2269,6 @@ mod selection_tests {
     }
 
     #[test]
-    fn directory_indices_include_descendants_only() {
-        let tree = Tree {
-            files: vec![("root".into(), 0)],
-            directories: BTreeMap::from([
-                (
-                    "dir".into(),
-                    Tree {
-                        files: vec![("file".into(), 1)],
-                        directories: BTreeMap::from([(
-                            "nested".into(),
-                            Tree {
-                                files: vec![("deep".into(), 2)],
-                                directories: BTreeMap::new(),
-                            },
-                        )]),
-                    },
-                ),
-                (
-                    "other".into(),
-                    Tree {
-                        files: vec![("file".into(), 3)],
-                        directories: BTreeMap::new(),
-                    },
-                ),
-            ]),
-        };
-        assert_eq!(
-            tree.directories[std::ffi::OsStr::new("dir")].file_indices(),
-            vec![1, 2]
-        );
-    }
-
-    #[test]
     fn staging_is_single_flight_and_stale_completion_does_not_reload() {
         let mut viewer = Viewer::start(
             cli::Options {
@@ -2479,6 +2285,7 @@ mod selection_tests {
             status: "M".into(),
             untracked: false,
             staged: false,
+            stat: None,
         };
         viewer.comparison = Some(Arc::new(Comparison {
             repo: "/nonexistent-differ-test-repository".into(),
@@ -2750,6 +2557,7 @@ mod refresh_tests {
         let selected = viewer.selected_key();
         viewer.branch_filter = "NO MATCH".into();
         viewer.commit_filter = older.to_uppercase();
+        viewer.file_filter = "FILE".into();
         let query = view::fold_filter_text(&viewer.commit_filter);
         let matching = |history: &History| {
             history
@@ -2774,6 +2582,7 @@ mod refresh_tests {
         assert_eq!(viewer.selected_key(), selected);
         assert_eq!(viewer.branch_filter, "NO MATCH");
         assert_eq!(viewer.commit_filter, older.to_uppercase());
+        assert_eq!(viewer.file_filter, "FILE");
         viewer.history_limit = 2;
         viewer.reload(None, false);
         viewer.accept(Event::History(

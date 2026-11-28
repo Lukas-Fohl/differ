@@ -1,0 +1,1160 @@
+//! Changed-file sidebar: folder tree or flat list, filter, line counts, staging controls.
+
+use crate::{Viewer, status_color};
+use bevy_egui::egui;
+use differ::{
+    git::{Comparison, DiffStat},
+    view,
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::{OsStr, OsString},
+    path::Path,
+};
+
+#[derive(Default)]
+pub struct Tree {
+    pub directories: BTreeMap<OsString, Tree>,
+    pub files: Vec<(OsString, usize)>,
+}
+
+impl Tree {
+    pub fn new(c: &Comparison, staged: bool) -> Self {
+        let mut root = Self::default();
+        for (index, file) in c
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.staged == staged)
+        {
+            let parts: Vec<_> = file
+                .path
+                .components()
+                .map(|c| c.as_os_str().to_owned())
+                .collect();
+            let mut node = &mut root;
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                node = node.directories.entry(part.clone()).or_default();
+            }
+            if let Some(name) = parts.last() {
+                node.files.push((name.clone(), index));
+            }
+        }
+        root
+    }
+
+    /// Every file beneath this directory, including nested directories.
+    pub fn file_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<_> = self.files.iter().map(|(_, index)| *index).collect();
+        for tree in self.directories.values() {
+            indices.extend(tree.file_indices());
+        }
+        indices
+    }
+
+    /// File indices in the order the tree displays them: directories (recursively)
+    /// before the files of each level. Compacting folder chains does not change it.
+    pub fn ordered_indices(&self) -> Vec<usize> {
+        let mut indices = Vec::new();
+        for tree in self.directories.values() {
+            indices.extend(tree.ordered_indices());
+        }
+        indices.extend(self.files.iter().map(|(_, index)| *index));
+        indices
+    }
+
+    fn any_visible(&self, visible: &[bool]) -> bool {
+        self.files.iter().any(|(_, index)| visible[*index])
+            || self
+                .directories
+                .values()
+                .any(|tree| tree.any_visible(visible))
+    }
+
+    fn visible_indices(&self, visible: &[bool]) -> Vec<usize> {
+        let mut indices = self.ordered_indices();
+        indices.retain(|index| visible[*index]);
+        indices
+    }
+}
+
+/// Follow a chain of directories that each hold exactly one directory and no
+/// files, so `src` → `foo` → `bar` renders as one `src/foo/bar` row.
+fn compact<'a>(name: &'a OsStr, tree: &'a Tree) -> (Vec<&'a OsStr>, &'a Tree) {
+    let mut names = vec![name];
+    let mut tree = tree;
+    while tree.files.is_empty() && tree.directories.len() == 1 {
+        let (child, next) = tree.directories.iter().next().unwrap();
+        names.push(child);
+        tree = next;
+    }
+    (names, tree)
+}
+
+fn display_names(names: &[&OsStr]) -> String {
+    names
+        .iter()
+        .map(|name| name.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Which files pass the sidebar filter (literal, case-insensitive path substring).
+pub fn filter_visibility(c: &Comparison, query: &str) -> Vec<bool> {
+    let query = view::fold_filter_text(query.trim());
+    c.files
+        .iter()
+        .map(|file| view::filter_matches(&query, &[&file.path.to_string_lossy()]))
+        .collect()
+}
+
+/// Paths that have both staged and unstaged entries.
+fn partially_staged(c: &Comparison) -> HashSet<&Path> {
+    let staged: HashSet<&Path> = c
+        .files
+        .iter()
+        .filter(|f| f.staged)
+        .map(|f| f.path.as_path())
+        .collect();
+    c.files
+        .iter()
+        .filter(|f| !f.staged && staged.contains(f.path.as_path()))
+        .map(|f| f.path.as_path())
+        .collect()
+}
+
+fn flat_order(c: &Comparison, tree: &Tree, visible: &[bool]) -> Vec<usize> {
+    let mut indices = tree.visible_indices(visible);
+    indices.sort_by(|a, b| c.files[*a].path.cmp(&c.files[*b].path));
+    indices
+}
+
+/// File indices in the sidebar's visual order (Staged section, then Unstaged in
+/// working-tree mode), honouring the flat-list setting and the filter. Collapsed
+/// folders are still included.
+pub fn displayed_order(
+    c: &Comparison,
+    staged_tree: &Tree,
+    tree: &Tree,
+    flat: bool,
+    filter: &str,
+) -> Vec<usize> {
+    let visible = filter_visibility(c, filter);
+    let trees: &[&Tree] = if c.working_tree {
+        &[staged_tree, tree]
+    } else {
+        &[tree]
+    };
+    trees
+        .iter()
+        .flat_map(|tree| {
+            if flat {
+                flat_order(c, tree, &visible)
+            } else {
+                tree.visible_indices(&visible)
+            }
+        })
+        .collect()
+}
+
+impl Viewer {
+    /// The sidebar's displayed file order, for keyboard navigation.
+    #[allow(dead_code)]
+    pub fn sidebar_order(&self) -> Vec<usize> {
+        self.comparison.as_ref().map_or_else(Vec::new, |c| {
+            displayed_order(
+                c,
+                &self.staged_tree,
+                &self.tree,
+                self.settings.flat_list,
+                &self.file_filter,
+            )
+        })
+    }
+}
+
+/// Summed line counts for a group of files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub added: u64,
+    pub removed: u64,
+    pub lines: bool,
+    pub binary: bool,
+}
+
+pub fn totals(c: &Comparison, indices: impl IntoIterator<Item = usize>) -> Totals {
+    let mut totals = Totals::default();
+    for index in indices {
+        match c.files[index].stat {
+            Some(DiffStat::Lines { added, removed }) => {
+                totals.added += u64::from(added);
+                totals.removed += u64::from(removed);
+                totals.lines = true;
+            }
+            Some(DiffStat::Binary) => totals.binary = true,
+            None => {}
+        }
+    }
+    totals
+}
+
+/// `+N −M` text segments; binary-only groups read `bin`. Zero sides are omitted
+/// unless both are zero.
+pub fn totals_text(totals: Totals) -> Vec<(String, Option<bool>)> {
+    if !totals.lines || (totals.added == 0 && totals.removed == 0) {
+        return if totals.binary {
+            vec![("bin".into(), None)]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut parts = Vec::new();
+    if totals.added > 0 {
+        parts.push((format!("+{}", totals.added), Some(true)));
+    }
+    if totals.removed > 0 {
+        parts.push((format!("−{}", totals.removed), Some(false)));
+    }
+    parts
+}
+
+#[derive(Default)]
+struct Output {
+    selected: Option<usize>,
+    toggle: Option<Vec<usize>>,
+    error: Option<String>,
+    message_cleared: bool,
+}
+
+struct Context<'a> {
+    c: &'a Comparison,
+    staged: bool,
+    flat: bool,
+    filtering: bool,
+    visible: &'a [bool],
+    partial: &'a HashSet<&'a Path>,
+    /// Why staging controls are unavailable right now, if they are.
+    disabled: Option<&'static str>,
+    /// Right edge of the visible list, so counts and buttons line up on every row
+    /// even after a long name widened the scrollable content.
+    right_edge: f32,
+}
+
+impl Context<'_> {
+    fn dir_id(&self, path: &Path) -> egui::Id {
+        egui::Id::new(("sidebar_dir", &self.c.repo, self.staged, path))
+    }
+
+    fn section_id(&self) -> egui::Id {
+        egui::Id::new(("staging_section", &self.c.repo, self.staged))
+    }
+
+    /// The staging button for a group: hidden outside the working tree.
+    fn stage_button(&self, indices: &[usize], what: &str) -> Option<StageButton> {
+        if !self.c.working_tree || indices.is_empty() {
+            return None;
+        }
+        let conflicted = indices.iter().any(|&i| self.c.files[i].status == "U");
+        let disabled = if conflicted {
+            Some("Resolve merge conflicts before staging or unstaging".to_owned())
+        } else {
+            self.disabled.map(str::to_owned)
+        };
+        Some(StageButton {
+            unstage: self.staged,
+            disabled,
+            hover: format!("{} {what}", if self.staged { "Unstage" } else { "Stage" }),
+        })
+    }
+
+    /// Persisted open state of every (compacted) folder beneath `tree`.
+    fn set_open_recursive(&self, ctx: &egui::Context, tree: &Tree, prefix: &Path, open: bool) {
+        for (name, child) in &tree.directories {
+            let (names, child) = compact(name, child);
+            let path = names.iter().fold(prefix.to_path_buf(), |p, n| p.join(n));
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ctx,
+                self.dir_id(&path),
+                true,
+            );
+            state.set_open(open);
+            state.store(ctx);
+            self.set_open_recursive(ctx, child, &path, open);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StageButton {
+    unstage: bool,
+    disabled: Option<String>,
+    hover: String,
+}
+
+struct Row {
+    /// Openness of a folder caret, or `None` for rows without one.
+    caret: Option<f32>,
+    reserve_caret: bool,
+    text: egui::text::LayoutJob,
+    marker: Option<&'static str>,
+    totals: Totals,
+    selected: bool,
+    dim: bool,
+    button: Option<StageButton>,
+}
+
+struct RowResponse {
+    row: egui::Response,
+    button_clicked: bool,
+}
+
+fn paint_caret(ui: &egui::Ui, rect: egui::Rect, openness: f32, color: egui::Color32) {
+    let rect = egui::Rect::from_center_size(rect.center(), rect.size() * 0.6);
+    let mut points = vec![rect.left_top(), rect.right_top(), rect.center_bottom()];
+    let rotation = egui::emath::Rot2::from_angle(egui::emath::remap(
+        openness,
+        0.0..=1.0,
+        -std::f32::consts::TAU / 4.0..=0.0,
+    ));
+    for p in &mut points {
+        *p = rect.center() + rotation * (*p - rect.center());
+    }
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
+fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowResponse {
+    let dark = ui.visuals().dark_mode;
+    let height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Button) + 4.0);
+    let pad = ui.spacing().button_padding.x;
+    let gap = 6.0;
+    let caret_width = if spec.reserve_caret || spec.caret.is_some() {
+        ui.spacing().icon_width + 2.0
+    } else {
+        0.0
+    };
+    let weak = ui.visuals().weak_text_color();
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let mut stats = egui::text::LayoutJob::default();
+    for (i, (text, added)) in totals_text(spec.totals).into_iter().enumerate() {
+        let color = match added {
+            Some(added) => status_color(if added { 'A' } else { 'D' }, dark),
+            None => weak,
+        };
+        let leading = if i == 0 { 0.0 } else { 4.0 };
+        stats.append(
+            &text,
+            leading,
+            egui::TextFormat::simple(small.clone(), color),
+        );
+    }
+    let painter = ui.painter().clone();
+    let stats = (!stats.is_empty()).then(|| painter.layout_job(stats));
+    let marker = spec
+        .marker
+        .map(|text| painter.layout_no_wrap(text.into(), small.clone(), weak));
+    let text = painter.layout_job(spec.text);
+    let button_width = if spec.button.is_some() { height } else { 0.0 };
+    let right_width = stats.as_ref().map_or(0.0, |g| g.size().x + gap)
+        + marker.as_ref().map_or(0.0, |g| g.size().x + gap)
+        + button_width;
+    let needed = pad * 2.0 + caret_width + text.size().x + gap + right_width;
+    let width = (right_edge - ui.cursor().left()).max(needed);
+    let (_, rect) = ui.allocate_space(egui::vec2(width, height));
+    let response = ui.interact(rect, id, egui::Sense::click());
+    crate::keys::reveal_if_requested(&response, spec.selected);
+    let pointer_inside = ui.rect_contains_pointer(rect);
+    let visuals = ui.visuals();
+    if spec.selected {
+        painter.rect_filled(rect, 4.0, visuals.selection.bg_fill);
+    } else if pointer_inside && !spec.dim {
+        painter.rect_filled(rect, 4.0, visuals.widgets.hovered.weak_bg_fill);
+    }
+    let ink = if spec.dim { weak } else { visuals.text_color() };
+    let mut x = rect.left() + pad;
+    if let Some(openness) = spec.caret {
+        let caret = egui::Rect::from_min_size(
+            egui::pos2(x, rect.center().y - caret_width / 2.0),
+            egui::vec2(caret_width, caret_width),
+        );
+        paint_caret(ui, caret, openness, if spec.dim { weak } else { ink });
+    }
+    x += caret_width;
+    painter.galley(
+        egui::pos2(x, rect.center().y - text.size().y / 2.0),
+        text,
+        ink,
+    );
+    let mut right = rect.right() - pad;
+    let mut button_clicked = false;
+    if let Some(button) = spec.button {
+        let button_rect = egui::Rect::from_center_size(
+            egui::pos2(right - button_width / 2.0, rect.center().y),
+            egui::vec2(button_width - 2.0, height - 2.0),
+        );
+        right -= button_width;
+        if pointer_inside || spec.selected {
+            let enabled = button.disabled.is_none();
+            let sense = if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let response = ui.interact(button_rect, id.with("stage"), sense);
+            if enabled && response.hovered() {
+                painter.rect_filled(button_rect, 4.0, ui.visuals().widgets.active.bg_fill);
+            }
+            painter.text(
+                button_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if button.unstage { "−" } else { "+" },
+                egui::TextStyle::Button.resolve(ui.style()),
+                if enabled {
+                    ink
+                } else {
+                    weak.gamma_multiply(0.6)
+                },
+            );
+            let response = match &button.disabled {
+                Some(reason) => response.on_hover_text(reason.as_str()),
+                None => response.on_hover_text(button.hover.as_str()),
+            };
+            button_clicked = enabled && response.clicked();
+        }
+    }
+    if let Some(stats) = stats {
+        right -= gap;
+        let size = stats.size();
+        painter.galley(
+            egui::pos2(right - size.x, rect.center().y - size.y / 2.0),
+            stats,
+            weak,
+        );
+        right -= size.x;
+    }
+    if let Some(marker) = marker {
+        right -= gap;
+        let size = marker.size();
+        painter.galley(
+            egui::pos2(right - size.x, rect.center().y - size.y / 2.0),
+            marker,
+            weak,
+        );
+    }
+    RowResponse {
+        row: response,
+        button_clicked,
+    }
+}
+
+fn file_label(ui: &egui::Ui, status: char, name: &str) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let mut label = egui::text::LayoutJob::default();
+    label.append(
+        &format!("{status}  "),
+        0.0,
+        egui::TextFormat::simple(font.clone(), status_color(status, ui.visuals().dark_mode)),
+    );
+    label.append(
+        name,
+        0.0,
+        egui::TextFormat::simple(font, ui.visuals().text_color()),
+    );
+    label
+}
+
+fn reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(windows) {
+        "Show in Explorer"
+    } else {
+        "Open containing folder"
+    }
+}
+
+/// Open the system file manager at `relative` (or its nearest existing folder)
+/// without waiting for it.
+pub fn reveal(repo: &Path, relative: &Path) -> Result<(), String> {
+    let target = repo.join(relative);
+    let mut folder = if target.is_dir() {
+        target.clone()
+    } else {
+        target
+            .parent()
+            .map_or_else(|| repo.to_path_buf(), Path::to_path_buf)
+    };
+    while !folder.is_dir() && folder.starts_with(repo) && folder != repo {
+        if !folder.pop() {
+            break;
+        }
+    }
+    let select_file = target.is_file();
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        if select_file {
+            command.arg("-R").arg(&target);
+        } else {
+            command.arg(&folder);
+        }
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = std::process::Command::new("explorer");
+        if select_file {
+            let mut select = OsString::from("/select,");
+            select.push(target.as_os_str());
+            command.arg(select);
+        } else {
+            command.arg(&folder);
+        }
+        command
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut command = {
+        let _ = select_file;
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(&folder);
+        command
+    };
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Could not open {}: {error}", folder.display()))?;
+    // Reap the file manager launcher without blocking the UI.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn copy_menu(ui: &mut egui::Ui, out: &mut Output, repo: &Path, path: &Path, file: bool) {
+    if ui.button("Copy path").clicked() {
+        ui.ctx().copy_text(path.to_string_lossy().into_owned());
+        ui.close();
+    }
+    if file && ui.button("Copy file name").clicked() {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        ui.ctx().copy_text(name.to_string_lossy().into_owned());
+        ui.close();
+    }
+    if ui.button(reveal_label()).clicked() {
+        match reveal(repo, path) {
+            Ok(()) => out.message_cleared = true,
+            Err(error) => out.error = Some(error),
+        }
+        ui.close();
+    }
+}
+
+fn stage_menu_item(
+    ui: &mut egui::Ui,
+    out: &mut Output,
+    button: &Option<StageButton>,
+    label: &str,
+    indices: &[usize],
+) {
+    let Some(button) = button else {
+        return;
+    };
+    let response = ui.add_enabled(button.disabled.is_none(), egui::Button::new(label));
+    let response = match &button.disabled {
+        Some(reason) => response.on_disabled_hover_text(reason.as_str()),
+        None => response,
+    };
+    if response.clicked() {
+        out.toggle = Some(indices.to_vec());
+        ui.close();
+    }
+    ui.separator();
+}
+
+fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, name: &str) {
+    let file = &cx.c.files[index];
+    let status = file.status.chars().next().unwrap_or('M');
+    let partial = cx.c.working_tree && cx.partial.contains(file.path.as_path());
+    let button = cx.stage_button(&[index], "this file");
+    let selected = out.selected == Some(index);
+    let response = row(
+        ui,
+        egui::Id::new(("sidebar_file", &cx.c.repo, cx.staged, &file.path)),
+        cx.right_edge,
+        Row {
+            caret: None,
+            reserve_caret: !cx.flat,
+            text: file_label(ui, status, name),
+            marker: partial.then_some("partial"),
+            totals: totals(cx.c, [index]),
+            selected,
+            dim: false,
+            button: button.clone(),
+        },
+    );
+    if response.button_clicked {
+        out.toggle = Some(vec![index]);
+    }
+    let row = response.row.on_hover_ui(|ui| {
+        ui.label(file.path.to_string_lossy());
+        if file.old_path != file.path {
+            ui.weak(format!("Renamed from {}", file.old_path.to_string_lossy()));
+        }
+        if partial {
+            ui.weak(if file.staged {
+                "Also has unstaged changes"
+            } else {
+                "Also has staged changes"
+            });
+        }
+        if let Some(button) = &button {
+            ui.weak(match &button.disabled {
+                Some(reason) => reason.as_str(),
+                None if file.staged => "Double-click or press − to unstage this file",
+                None => "Double-click or press + to stage this entire file",
+            });
+        }
+    });
+    if row.clicked() {
+        out.selected = Some(index);
+    }
+    if row.double_clicked() && button.as_ref().is_some_and(|b| b.disabled.is_none()) {
+        out.toggle = Some(vec![index]);
+    }
+    row.context_menu(|ui| {
+        let label = if file.staged {
+            "Unstage file"
+        } else {
+            "Stage file"
+        };
+        stage_menu_item(ui, out, &button, label, &[index]);
+        copy_menu(ui, out, &cx.c.repo, &file.path, true);
+    });
+}
+
+fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, prefix: &Path) {
+    for (name, child) in &tree.directories {
+        let (names, child) = compact(name, child);
+        if cx.filtering && !child.any_visible(cx.visible) {
+            continue;
+        }
+        let path = names.iter().fold(prefix.to_path_buf(), |p, n| p.join(n));
+        let id = cx.dir_id(&path);
+        let mut state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+        let openness = if cx.filtering {
+            1.0
+        } else {
+            state.openness(ui.ctx())
+        };
+        let indices = child.visible_indices(cx.visible);
+        let button = cx.stage_button(&indices, "all changed files in this folder");
+        let response = row(
+            ui,
+            id.with("row"),
+            cx.right_edge,
+            Row {
+                caret: Some(openness),
+                reserve_caret: true,
+                text: egui::text::LayoutJob::simple_singleline(
+                    display_names(&names),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    ui.visuals().text_color(),
+                ),
+                marker: None,
+                totals: totals(cx.c, indices.iter().copied()),
+                selected: false,
+                dim: false,
+                button: button.clone(),
+            },
+        );
+        if response.button_clicked {
+            out.toggle = Some(indices.clone());
+        }
+        let header = response.row.on_hover_ui(|ui| {
+            ui.label(path.to_string_lossy());
+            ui.weak(match &button {
+                Some(StageButton {
+                    disabled: Some(reason),
+                    ..
+                }) => reason.as_str(),
+                Some(_) if cx.staged => "Click to expand or collapse · − unstages the folder",
+                Some(_) => "Click to expand or collapse · + stages the folder",
+                None => "Click to expand or collapse",
+            });
+        });
+        if header.clicked() && !cx.filtering {
+            state.toggle(ui);
+        }
+        header.context_menu(|ui| {
+            let label = if cx.staged {
+                "Unstage all in folder"
+            } else {
+                "Stage all in folder"
+            };
+            stage_menu_item(ui, out, &button, label, &indices);
+            copy_menu(ui, out, &cx.c.repo, &path, false);
+            ui.separator();
+            if ui.button("Expand all").clicked() {
+                state.set_open(true);
+                cx.set_open_recursive(ui.ctx(), child, &path, true);
+                ui.close();
+            }
+            if ui.button("Collapse all").clicked() {
+                state.set_open(false);
+                cx.set_open_recursive(ui.ctx(), child, &path, false);
+                ui.close();
+            }
+        });
+        if cx.filtering {
+            state.store(ui.ctx());
+            ui.indent(id, |ui| show_tree(ui, cx, out, child, &path));
+        } else {
+            state.show_body_indented(&header, ui, |ui| show_tree(ui, cx, out, child, &path));
+        }
+    }
+    for (name, index) in &tree.files {
+        if cx.visible[*index] {
+            show_file(ui, cx, out, *index, &name.to_string_lossy());
+        }
+    }
+}
+
+fn show_files(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) {
+    if cx.flat {
+        for index in flat_order(cx.c, tree, cx.visible) {
+            show_file(
+                ui,
+                cx,
+                out,
+                index,
+                &cx.c.files[index].path.to_string_lossy(),
+            );
+        }
+    } else {
+        show_tree(ui, cx, out, tree, Path::new(""));
+    }
+}
+
+fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) {
+    let total = tree.file_indices().len();
+    let indices = tree.visible_indices(cx.visible);
+    let title = if cx.staged { "Staged" } else { "Unstaged" };
+    let count = if cx.filtering {
+        format!(" · {} of {total}", indices.len())
+    } else {
+        format!(" · {total}")
+    };
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let weak = ui.visuals().weak_text_color();
+    let empty = indices.is_empty();
+    let mut text = egui::text::LayoutJob::default();
+    text.append(
+        title,
+        0.0,
+        egui::TextFormat::simple(
+            font.clone(),
+            if empty {
+                weak
+            } else {
+                ui.visuals().strong_text_color()
+            },
+        ),
+    );
+    text.append(&count, 0.0, egui::TextFormat::simple(font, weak));
+    let id = cx.section_id();
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    let button = cx.stage_button(
+        &indices,
+        if cx.staged {
+            "everything"
+        } else {
+            "all changes"
+        },
+    );
+    let response = row(
+        ui,
+        id.with("row"),
+        cx.right_edge,
+        Row {
+            caret: (!empty).then(|| state.openness(ui.ctx())),
+            reserve_caret: true,
+            text,
+            marker: None,
+            totals: totals(cx.c, indices.iter().copied()),
+            selected: false,
+            dim: empty,
+            button: button.clone(),
+        },
+    );
+    if empty {
+        return;
+    }
+    if response.button_clicked {
+        out.toggle = Some(indices.clone());
+    }
+    let header = response.row;
+    if header.clicked() {
+        state.toggle(ui);
+    }
+    header.context_menu(|ui| {
+        let label = if cx.staged {
+            "Unstage all"
+        } else {
+            "Stage all"
+        };
+        stage_menu_item(ui, out, &button, label, &indices);
+        if ui.button("Expand all").clicked() {
+            state.set_open(true);
+            cx.set_open_recursive(ui.ctx(), tree, Path::new(""), true);
+            ui.close();
+        }
+        if ui.button("Collapse all").clicked() {
+            cx.set_open_recursive(ui.ctx(), tree, Path::new(""), false);
+            ui.close();
+        }
+    });
+    state.show_body_indented(&header, ui, |ui| show_files(ui, cx, out, tree));
+}
+
+fn filter_field(ui: &mut egui::Ui, query: &mut String) {
+    ui.horizontal(|ui| {
+        let clear_width = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+        let response = ui.add(
+            egui::TextEdit::singleline(query)
+                .id(egui::Id::new("sidebar_filter"))
+                .hint_text("Filter files…")
+                .desired_width((ui.available_width() - clear_width).max(40.0)),
+        );
+        if ui
+            .add_enabled(!query.is_empty(), egui::Button::new("×").small())
+            .on_hover_text("Clear filter")
+            .clicked()
+        {
+            query.clear();
+            response.request_focus();
+        }
+    });
+}
+
+/// The contents of the changed-files sidebar pane.
+pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison, error_color: egui::Color32) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("CHANGES").small().strong().weak());
+        ui.weak(c.files.len().to_string());
+        if viewer.staging_in_progress() {
+            ui.spinner().on_hover_text("Updating staging area…");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let flat = viewer.settings.flat_list;
+            if ui
+                .selectable_label(flat, egui::RichText::new("List").small())
+                .on_hover_text(if flat {
+                    "Showing full paths in a flat list · click for the folder tree"
+                } else {
+                    "Show full paths in a flat list instead of a folder tree"
+                })
+                .clicked()
+            {
+                viewer.settings.flat_list = !flat;
+            }
+        });
+    });
+    ui.add_space(4.0);
+    filter_field(ui, &mut viewer.file_filter);
+    ui.add_space(4.0);
+    if let Some(error) = &viewer.refresh_error {
+        ui.colored_label(error_color, format!("Auto-refresh failed: {error}"));
+    }
+    if let Some(error) = &viewer.staging_error {
+        ui.colored_label(error_color, error);
+    }
+    if let Some(error) = viewer.sidebar_error.clone() {
+        ui.horizontal(|ui| {
+            ui.colored_label(error_color, error);
+            if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                viewer.sidebar_error = None;
+            }
+        });
+    }
+    let filtering = !viewer.file_filter.trim().is_empty();
+    let visible = filter_visibility(c, &viewer.file_filter);
+    let partial = partially_staged(c);
+    let disabled = if viewer.staging_in_progress() {
+        Some("Wait for the staging area to finish updating")
+    } else if viewer.refresh_error.is_some() {
+        Some("Staging is unavailable until auto-refresh recovers")
+    } else {
+        None
+    };
+    let mut out = Output {
+        selected: viewer.selected,
+        ..Default::default()
+    };
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let right_edge = ui.max_rect().right();
+            let base = |staged| Context {
+                c,
+                staged,
+                flat: viewer.settings.flat_list,
+                filtering,
+                visible: &visible,
+                partial: &partial,
+                disabled,
+                right_edge,
+            };
+            if c.working_tree {
+                show_section(ui, &base(true), &mut out, &viewer.staged_tree);
+                show_section(ui, &base(false), &mut out, &viewer.tree);
+            } else {
+                show_files(ui, &base(false), &mut out, &viewer.tree);
+            }
+            if filtering && !visible.iter().any(|v| *v) {
+                ui.add_space(4.0);
+                ui.weak("No matching files");
+            }
+        });
+    if let Some(error) = out.error {
+        viewer.sidebar_error = Some(error);
+    } else if out.message_cleared {
+        viewer.sidebar_error = None;
+    }
+    if let Some(indices) = out.toggle {
+        viewer.toggle_staging(&indices);
+    }
+    if viewer.selected != out.selected {
+        ui.ctx().request_repaint();
+    }
+    viewer.selected = out.selected;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use differ::git::ChangedFile;
+
+    fn comparison(paths: &[(&str, bool, Option<DiffStat>)]) -> Comparison {
+        Comparison {
+            repo: "/repo".into(),
+            old: "INDEX".into(),
+            new: "WORKTREE".into(),
+            label: String::new(),
+            working_tree: true,
+            files: paths
+                .iter()
+                .map(|(path, staged, stat)| ChangedFile {
+                    path: path.into(),
+                    old_path: path.into(),
+                    status: "M".into(),
+                    staged: *staged,
+                    stat: *stat,
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn directory_indices_include_descendants_only() {
+        let tree = Tree {
+            files: vec![("root".into(), 0)],
+            directories: BTreeMap::from([
+                (
+                    "dir".into(),
+                    Tree {
+                        files: vec![("file".into(), 1)],
+                        directories: BTreeMap::from([(
+                            "nested".into(),
+                            Tree {
+                                files: vec![("deep".into(), 2)],
+                                directories: BTreeMap::new(),
+                            },
+                        )]),
+                    },
+                ),
+                (
+                    "other".into(),
+                    Tree {
+                        files: vec![("file".into(), 3)],
+                        directories: BTreeMap::new(),
+                    },
+                ),
+            ]),
+        };
+        assert_eq!(
+            tree.directories[std::ffi::OsStr::new("dir")].file_indices(),
+            vec![1, 2]
+        );
+        assert_eq!(tree.ordered_indices(), vec![2, 1, 3, 0]);
+    }
+
+    #[test]
+    fn single_child_folder_chains_compact_into_one_row() {
+        let c = comparison(&[
+            ("src/foo/bar/a.rs", false, None),
+            ("src/foo/bar/b.rs", false, None),
+            ("src/foo/baz/c.rs", false, None),
+            ("docs/deep/only/readme", false, None),
+            ("top", false, None),
+        ]);
+        let tree = Tree::new(&c, false);
+        let (names, docs) = compact(OsStr::new("docs"), &tree.directories[OsStr::new("docs")]);
+        assert_eq!(display_names(&names), "docs/deep/only");
+        assert_eq!(docs.files.len(), 1);
+        let (names, foo) = compact(OsStr::new("src"), &tree.directories[OsStr::new("src")]);
+        // `foo` holds two folders, so the chain stops there.
+        assert_eq!(display_names(&names), "src/foo");
+        assert_eq!(foo.directories.len(), 2);
+        // A folder with a file is never merged with its child.
+        let (names, _) = compact(OsStr::new("bar"), &foo.directories[OsStr::new("bar")]);
+        assert_eq!(names.len(), 1);
+        // Display order: directories first (alphabetically), then files.
+        assert_eq!(tree.ordered_indices(), vec![3, 0, 1, 2, 4]);
+    }
+
+    #[test]
+    fn filter_matches_path_substrings_and_hides_empty_folders() {
+        let c = comparison(&[
+            ("src/Main.rs", false, None),
+            ("src/view.rs", true, None),
+            ("README.md", false, None),
+            ("docs/guide.md", false, None),
+        ]);
+        let visible = filter_visibility(&c, "MAIN");
+        assert_eq!(visible, vec![true, false, false, false]);
+        let tree = Tree::new(&c, false);
+        assert!(tree.directories[OsStr::new("src")].any_visible(&visible));
+        assert!(!tree.directories[OsStr::new("docs")].any_visible(&visible));
+        assert_eq!(filter_visibility(&c, "  "), vec![true; 4]);
+        assert_eq!(filter_visibility(&c, ".*"), vec![false; 4]);
+        assert_eq!(
+            filter_visibility(&c, "src/"),
+            vec![true, true, false, false]
+        );
+
+        let staged = Tree::new(&c, true);
+        assert_eq!(
+            displayed_order(&c, &staged, &tree, false, ""),
+            vec![1, 3, 0, 2]
+        );
+        assert_eq!(
+            displayed_order(&c, &staged, &tree, true, ""),
+            vec![1, 2, 3, 0]
+        );
+        assert_eq!(
+            displayed_order(&c, &staged, &tree, false, ".md"),
+            vec![3, 2]
+        );
+        assert!(displayed_order(&c, &staged, &tree, true, "nothing").is_empty());
+    }
+
+    #[test]
+    fn totals_sum_lines_and_mark_binary_or_unknown_groups() {
+        let lines = |added, removed| Some(DiffStat::Lines { added, removed });
+        let c = comparison(&[
+            ("a", false, lines(3, 1)),
+            ("b", false, lines(0, 2)),
+            ("bin", false, Some(DiffStat::Binary)),
+            ("unknown", false, None),
+        ]);
+        let all = totals(&c, 0..4);
+        assert_eq!(
+            (all.added, all.removed, all.lines, all.binary),
+            (3, 3, true, true)
+        );
+        let text = |indices: Vec<usize>| -> Vec<String> {
+            totals_text(totals(&c, indices))
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect()
+        };
+        assert_eq!(text(vec![0, 1]), vec!["+3", "−3"]);
+        assert_eq!(text(vec![1]), vec!["−2"]);
+        assert_eq!(text(vec![2]), vec!["bin"]);
+        assert!(text(vec![3]).is_empty());
+        assert_eq!(text(vec![0, 2]), vec!["+3", "−1"]);
+        // Pure renames and mode changes have no line count to show.
+        let renamed = comparison(&[("r", true, lines(0, 0))]);
+        assert!(totals_text(totals(&renamed, [0])).is_empty());
+    }
+
+    #[test]
+    fn panel_renders_tree_flat_and_filtered_views() {
+        let lines = Some(DiffStat::Lines {
+            added: 2,
+            removed: 1,
+        });
+        let c = std::sync::Arc::new(comparison(&[
+            ("src/deep/only/a.rs", false, lines),
+            ("src/deep/only/a.rs", true, lines),
+            ("src/b.rs", false, Some(DiffStat::Binary)),
+            (
+                "a very long file name that is wider than the sidebar.txt",
+                false,
+                None,
+            ),
+        ]));
+        let mut viewer = Viewer::start(
+            crate::cli::Options {
+                repo: Some("/nonexistent-differ-test-repository".into()),
+                target: differ::git::Target::Worktree,
+            },
+            crate::Settings::default(),
+        );
+        viewer.tree = Tree::new(&c, false);
+        viewer.staged_tree = Tree::new(&c, true);
+        viewer.comparison = Some(c.clone());
+        viewer.selected = Some(0);
+        let ctx = egui::Context::default();
+        for (flat, filter) in [(false, ""), (true, ""), (false, "a.RS"), (true, "none")] {
+            viewer.settings.flat_list = flat;
+            viewer.file_filter = filter.into();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(240.0, 400.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(100.0, 90.0))],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| panel(ui, &mut viewer, &c, egui::Color32::RED));
+                },
+            );
+            assert_eq!(viewer.selected, Some(0));
+            assert!(!viewer.staging_pending);
+        }
+        assert_eq!(viewer.sidebar_order(), Vec::<usize>::new());
+        viewer.file_filter.clear();
+        assert_eq!(viewer.sidebar_order(), vec![1, 3, 2, 0]);
+        viewer.settings.flat_list = false;
+        assert_eq!(viewer.sidebar_order(), vec![1, 0, 2, 3]);
+    }
+
+    #[test]
+    fn partially_staged_paths_appear_in_both_sections() {
+        let c = comparison(&[
+            ("both", false, None),
+            ("both", true, None),
+            ("only staged", true, None),
+            ("only unstaged", false, None),
+        ]);
+        let partial = partially_staged(&c);
+        assert_eq!(partial.len(), 1);
+        assert!(partial.contains(Path::new("both")));
+    }
+}
