@@ -1,3 +1,4 @@
+use differ::projects;
 use std::{
     env, fs,
     io::{self, Write},
@@ -54,6 +55,8 @@ pub struct Settings {
     pub last_repo: Option<PathBuf>,
     /// Show changed files as a flat list of full paths instead of a folder tree.
     pub flat_list: bool,
+    /// Successfully opened projects, most recent first.
+    pub recent_repos: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -66,6 +69,7 @@ impl Default for Settings {
             sidebar_width: 244.0,
             last_repo: None,
             flat_list: false,
+            recent_repos: Vec::new(),
         }
     }
 }
@@ -137,16 +141,23 @@ impl Settings {
                 _ => {}
             }
         }
-        let bytes = &data[separator + 2..];
-        #[cfg(unix)]
-        let repo = {
-            use std::os::unix::ffi::OsStrExt;
-            Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+        // Version 1 stored a single path; newer files append NUL-separated
+        // recent projects after it (paths cannot contain NUL).
+        let mut paths = data[separator + 2..].split(|byte| *byte == 0);
+        settings.last_repo = paths.next().and_then(path_from_bytes);
+        let recent: Vec<PathBuf> = paths.filter_map(path_from_bytes).collect();
+        settings.recent_repos = if data[separator + 2..].contains(&0) {
+            projects::clean_recent(recent, projects::RECENT_LIMIT)
+        } else {
+            settings.last_repo.iter().cloned().collect()
         };
-        #[cfg(not(unix))]
-        let repo = std::str::from_utf8(bytes).ok().map(PathBuf::from);
-        settings.last_repo = repo.filter(|path| path.is_absolute());
         settings
+    }
+
+    /// Record a successfully opened project as the default and most recent one.
+    pub fn remember_project(&mut self, repo: &Path) {
+        self.last_repo = Some(repo.to_path_buf());
+        projects::push_recent(&mut self.recent_repos, repo, projects::RECENT_LIMIT);
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -171,13 +182,14 @@ impl Settings {
                 self.flat_list
             )?;
             if let Some(repo) = &self.last_repo {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::ffi::OsStrExt;
-                    output.write_all(repo.as_os_str().as_bytes())?;
-                }
-                #[cfg(not(unix))]
-                output.write_all(repo.to_string_lossy().as_bytes())?;
+                output.write_all(&path_bytes(repo))?;
+            }
+            for repo in &self.recent_repos {
+                output.write_all(b"\0")?;
+                output.write_all(&path_bytes(repo))?;
+            }
+            if self.recent_repos.is_empty() {
+                output.write_all(b"\0")?;
             }
             output.flush()?;
             drop(output);
@@ -188,6 +200,27 @@ impl Settings {
         }
         result
     }
+}
+
+fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    };
+    #[cfg(not(unix))]
+    let path = std::str::from_utf8(bytes).ok().map(PathBuf::from);
+    path.filter(|path| path.is_absolute())
+}
+
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    path.to_string_lossy().as_bytes().to_vec()
 }
 
 fn bounded(value: &str, default: f32, min: f32, max: f32) -> f32 {
@@ -215,7 +248,14 @@ mod tests {
             sidebar_width: 300.0,
             last_repo: Some(directory.join("project with spaces")),
             flat_list: true,
+            recent_repos: vec![
+                directory.join("project with spaces"),
+                directory.join("line\nbreak"),
+            ],
         };
+        settings.save(&file).unwrap();
+        assert_eq!(Settings::load(&file).unwrap(), settings);
+        settings.recent_repos.clear();
         settings.save(&file).unwrap();
         assert_eq!(Settings::load(&file).unwrap(), settings);
         settings.last_repo = None;
@@ -270,5 +310,36 @@ mod tests {
         assert!(!Theme::System.is_light(None));
         assert!(Theme::System.is_light(Some(true)));
         assert!(!Theme::Dark.is_light(Some(true)));
+    }
+
+    #[test]
+    fn version_one_last_project_becomes_the_first_recent_project() {
+        let settings = Settings::decode(b"differ-settings-v1\nsplit=true\n\n/home/me/repo");
+        assert_eq!(settings.last_repo, Some(PathBuf::from("/home/me/repo")));
+        assert_eq!(settings.recent_repos, vec![PathBuf::from("/home/me/repo")]);
+        let settings = Settings::decode(b"differ-settings-v1\n\n/a\0/b\0relative\0/a\0/c");
+        assert_eq!(settings.last_repo, Some(PathBuf::from("/a")));
+        assert_eq!(
+            settings.recent_repos,
+            ["/b", "/a", "/c"].map(PathBuf::from).to_vec()
+        );
+        assert!(
+            Settings::decode(b"differ-settings-v1\n\n")
+                .recent_repos
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn remembering_a_project_updates_last_and_recent() {
+        let mut settings = Settings::default();
+        settings.remember_project(Path::new("/one"));
+        settings.remember_project(Path::new("/two"));
+        settings.remember_project(Path::new("/one"));
+        assert_eq!(settings.last_repo, Some(PathBuf::from("/one")));
+        assert_eq!(
+            settings.recent_repos,
+            ["/one", "/two"].map(PathBuf::from).to_vec()
+        );
     }
 }

@@ -14,6 +14,11 @@ pub struct CommitSummary {
     pub id: String,
     pub short_id: String,
     pub subject: String,
+    pub author: String,
+    /// Author time in seconds since the Unix epoch.
+    pub time: i64,
+    /// Author time formatted in the local time zone, e.g. `2026-11-28 14:03`.
+    pub date: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,24 +105,33 @@ pub fn commit_history(
             arg("log"),
             arg("--date-order"),
             arg("--no-show-signature"),
-            arg("--format=%H%x00%h%x00%s"),
+            arg("--format=%H%x00%h%x00%an%x00%at%x00%ad%x00%s"),
+            arg("--date=format-local:%Y-%m-%d %H:%M"),
             arg(&format!("--skip={skip}")),
             arg(&format!("--max-count={limit}")),
             arg(&tip),
             arg("--"),
         ],
     )?;
-    String::from_utf8_lossy(&raw)
-        .lines()
+    parse_history(&String::from_utf8_lossy(&raw))
+}
+
+/// Parse `log` output with NUL-separated hash, short hash, author, Unix time,
+/// formatted date and subject. The subject is last so it may contain anything.
+fn parse_history(text: &str) -> Result<Vec<CommitSummary>, String> {
+    text.lines()
         .map(|line| {
-            let parts: Vec<_> = line.splitn(3, '\0').collect();
-            if parts.len() != 3 {
+            let parts: Vec<_> = line.splitn(6, '\0').collect();
+            let [id, short_id, author, time, date, subject] = parts[..] else {
                 return Err("Malformed commit history".into());
-            }
+            };
             Ok(CommitSummary {
-                id: parts[0].into(),
-                short_id: parts[1].into(),
-                subject: parts[2].into(),
+                id: id.into(),
+                short_id: short_id.into(),
+                subject: subject.into(),
+                author: author.into(),
+                time: time.parse().unwrap_or(0),
+                date: date.into(),
             })
         })
         .collect()
@@ -913,6 +927,9 @@ mod tests {
         assert_eq!(page[0].id, second);
         assert_eq!(page[0].subject, "second subject");
         assert!(second.starts_with(&page[0].short_id));
+        assert_eq!(page[0].author, "Test");
+        assert!(page[0].time > 1_000_000_000);
+        assert_eq!(page[0].date.len(), "2026-11-28 14:03".len());
         assert_eq!(commit_history(&r.0, "HEAD", 1, 1).unwrap()[0].id, first);
         assert!(commit_history(&r.0, "HEAD", 2, 1).unwrap().is_empty());
         assert!(
@@ -930,6 +947,26 @@ mod tests {
         assert_eq!(commit_history(&r.0, "HEAD", 0, 1).unwrap()[0].id, second);
         r.run(&["checkout", "-q", "--orphan", "empty"]);
         assert!(commit_history(&r.0, "HEAD", 0, 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_history_with_author_time_and_odd_subjects() {
+        let parsed =
+            parse_history("abc\0ab\0Ana Ñ\x001700000000\x002023-11-14 22:13\0fix: a\0b — c\n")
+                .unwrap();
+        assert_eq!(
+            parsed,
+            vec![CommitSummary {
+                id: "abc".into(),
+                short_id: "ab".into(),
+                subject: "fix: a\0b — c".into(),
+                author: "Ana Ñ".into(),
+                time: 1_700_000_000,
+                date: "2023-11-14 22:13".into(),
+            }]
+        );
+        assert_eq!(parse_history("").unwrap(), vec![]);
+        assert!(parse_history("abc\0ab\0subject only").is_err());
     }
 
     #[test]
