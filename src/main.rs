@@ -1366,30 +1366,43 @@ fn handle_dropped_folder(ctx: &egui::Context, viewer: &mut Viewer) {
     }
 }
 
-fn view_controls(ui: &mut egui::Ui, viewer: &mut Viewer) {
-    ui.horizontal_wrapped(|ui| {
+/// Start a new row unless a `ui.group` of buttons with these labels fits on
+/// the current one. Groups are measured up front because egui cannot wrap a
+/// group as a unit once it has started laying it out.
+fn wrap_before_group(ui: &mut egui::Ui, labels: &[&str]) {
+    let spacing = ui.spacing();
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let buttons: f32 = labels
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+                + spacing.button_padding.x * 2.0
+        })
+        .sum();
+    let frame = egui::Frame::group(ui.style()).total_margin().sum().x;
+    let width = buttons + spacing.item_spacing.x * labels.len().saturating_sub(1) as f32 + frame;
+    if width > ui.available_size_before_wrap().x && ui.cursor().left() > ui.max_rect().left() {
+        ui.end_row();
+    }
+}
+
+/// The diff view toggles, laid out inside a wrapping row.
+fn view_toggles(ui: &mut egui::Ui, viewer: &mut Viewer) {
+    {
+        wrap_before_group(ui, &["Inline", "Side by side"]);
         ui.group(|ui| {
             ui.selectable_value(&mut viewer.settings.split, false, "Inline");
             ui.selectable_value(&mut viewer.settings.split, true, "Side by side");
         });
+        wrap_before_group(ui, &["Changes", "Full file"]);
         ui.group(|ui| {
             ui.selectable_value(&mut viewer.settings.full, false, "Changes");
             ui.selectable_value(&mut viewer.settings.full, true, "Full file");
         });
-        ui.group(|ui| {
-            if ui
-                .toggle_value(&mut viewer.settings.ignore_whitespace, "Ignore whitespace")
-                .on_hover_text(
-                    "Treat lines that differ only in whitespace as unchanged (git diff -w)",
-                )
-                .changed()
-            {
-                viewer.reload_files();
-            }
-            ui.toggle_value(&mut viewer.settings.wrap, "Wrap lines")
-                .on_hover_text("Soft-wrap long lines instead of scrolling horizontally");
-        });
-    });
+    }
 }
 
 fn header_chip(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
@@ -1420,17 +1433,71 @@ fn diff_header(
         .unwrap_or(file.path.as_os_str())
         .to_string_lossy();
     let prepared = result.and_then(|result| result.as_ref().ok());
-    let trailing_id = ui.id().with("diff_header_trailing");
-    ui.horizontal_wrapped(|ui| {
-        let dark = ui.visuals().dark_mode;
-        let weak = ui.visuals().weak_text_color();
+    let dark = ui.visuals().dark_mode;
+    let weak = ui.visuals().weak_text_color();
+    // Row 1: file identity on the left (path truncates first), file actions
+    // pinned right. Row 2: view toggles, wrapping group by group.
+    ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if let Some(parent) = file.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            ui.label(egui::RichText::new(format!("{}/", parent.to_string_lossy())).weak())
-                .on_hover_text(full_path.as_ref());
-        }
-        ui.label(egui::RichText::new(name.as_ref()).strong())
-            .on_hover_text(full_path.as_ref());
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if c.working_tree {
+                let unavailable = if file.status == "U" {
+                    Some("Resolve merge conflicts first")
+                } else if viewer.staging_in_progress() {
+                    Some("Updating staging area…")
+                } else if viewer.refresh_error.is_some() {
+                    Some("Reload the repository before staging")
+                } else {
+                    None
+                };
+                let label = if file.staged {
+                    "Unstage file"
+                } else {
+                    "Stage file"
+                };
+                let button = ui.add_enabled(
+                    unavailable.is_none(),
+                    egui::Button::new(label).fill(ui.visuals().selection.bg_fill),
+                );
+                if button
+                    .on_disabled_hover_text(unavailable.unwrap_or_default())
+                    .clicked()
+                {
+                    viewer.toggle_staging(&[index]);
+                }
+            }
+            actions_menu(ui, viewer, c, index, prepared);
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                // File name first, folder after it, so narrow panes truncate
+                // the folder rather than the name.
+                let mut job = egui::text::LayoutJob::default();
+                let style = ui.style();
+                egui::RichText::new(name.as_ref()).strong().append_to(
+                    &mut job,
+                    style,
+                    egui::FontSelection::Default,
+                    egui::Align::Center,
+                );
+                if let Some(parent) = file.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    egui::RichText::new(format!("  {}/", parent.to_string_lossy()))
+                        .color(weak)
+                        .append_to(
+                            &mut job,
+                            style,
+                            egui::FontSelection::Default,
+                            egui::Align::Center,
+                        );
+                }
+                ui.add(egui::Label::new(job).truncate())
+                    .on_hover_text(full_path.as_ref());
+            });
+        });
+    });
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         if c.working_tree {
             header_chip(ui, if file.staged { "Staged" } else { "Unstaged" }, weak).on_hover_text(
                 if file.staged {
@@ -1456,40 +1523,8 @@ fn diff_header(
                     .on_hover_text(format!("{added} added, {removed} removed lines"));
             }
         }
-        let space = trailing_space(ui, trailing_id);
-        if space > 0.0 {
-            ui.add_space(space);
-        }
-        let mut trailing = ui.scope(|ui| view_controls(ui, viewer)).response.rect;
-        trailing |= actions_menu(ui, viewer, c, index, prepared).rect;
-        if c.working_tree {
-            let unavailable = if file.status == "U" {
-                Some("Resolve merge conflicts first")
-            } else if viewer.staging_in_progress() {
-                Some("Updating staging area…")
-            } else if viewer.refresh_error.is_some() {
-                Some("Reload the repository before staging")
-            } else {
-                None
-            };
-            let label = if file.staged {
-                "Unstage file"
-            } else {
-                "Stage file"
-            };
-            let button = ui.add_enabled(
-                unavailable.is_none(),
-                egui::Button::new(label).fill(ui.visuals().selection.bg_fill),
-            );
-            trailing |= button.rect;
-            if button
-                .on_disabled_hover_text(unavailable.unwrap_or_default())
-                .clicked()
-            {
-                viewer.toggle_staging(&[index]);
-            }
-        }
-        remember_trailing_width(ui, trailing_id, trailing);
+        ui.add_space(8.0);
+        view_toggles(ui, viewer);
     });
 }
 
@@ -1641,6 +1676,16 @@ fn view_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
             }
         });
         ui.separator();
+        if ui
+            .checkbox(&mut viewer.settings.ignore_whitespace, "Ignore whitespace")
+            .on_hover_text("Treat lines that differ only in whitespace as unchanged (git diff -w)")
+            .changed()
+        {
+            viewer.reload_files();
+        }
+        ui.checkbox(&mut viewer.settings.wrap, "Wrap lines")
+            .on_hover_text("Soft-wrap long lines instead of scrolling horizontally");
+        ui.separator();
         ui.label("Theme");
         let before = viewer.settings.theme;
         for (theme, label, hint) in [
@@ -1667,22 +1712,6 @@ fn view_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
 
 /// Space left in a wrapping row before trailing controls whose width was
 /// measured on the previous frame, so they can be pushed to the right edge.
-fn trailing_space(ui: &egui::Ui, id: egui::Id) -> f32 {
-    let width = ui.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.0);
-    ui.available_size_before_wrap().x - width - ui.spacing().item_spacing.x
-}
-
-fn remember_trailing_width(ui: &egui::Ui, id: egui::Id, rect: egui::Rect) {
-    let width = rect.width();
-    if ui
-        .data(|data| data.get_temp::<f32>(id))
-        .is_none_or(|old| (old - width).abs() > 0.5)
-    {
-        ui.data_mut(|data| data.insert_temp(id, width));
-        ui.ctx().request_repaint();
-    }
-}
-
 fn toolbar_picker(
     ui: &mut egui::Ui,
     id: &str,
@@ -1760,97 +1789,110 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
     let mut load_more = false;
     let mut branch_filter = std::mem::take(&mut viewer.branch_filter);
     let mut commit_filter = std::mem::take(&mut viewer.commit_filter);
-    ui.horizontal_wrapped(|ui| {
-        project_menu(ui, viewer);
-        if let Some(history) = &viewer.history {
-            let branch_label = if history.source == "HEAD" {
-                history
-                    .branches
-                    .current
-                    .as_deref()
-                    .unwrap_or("Detached HEAD")
-            } else {
-                history
-                    .source
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(&history.source)
-            };
-            toolbar_picker(
-                ui,
-                "branch_selector",
-                format!("Branch · {}", compact_label(branch_label, 15)),
-                0,
-                |ui, was_open| {
-                    picker_filter(ui, &mut branch_filter, "Filter branches…", !was_open);
-                    let query = view::fold_filter_text(&branch_filter);
-                    let mut matches = 0;
-                    let current = history
-                        .branches
-                        .current
-                        .as_ref()
-                        .filter(|name| history.branches.local.contains(name));
-                    let ordered = current.into_iter().chain(
+    // Lay out the View menu first, pinned right, so the pickers and the
+    // comparison line wrap in the space that remains instead of squeezing it.
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        ui.scope(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            view_menu(ui, viewer);
+        });
+        ui.with_layout(
+            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                project_menu(ui, viewer);
+                if let Some(history) = &viewer.history {
+                    let branch_label = if history.source == "HEAD" {
                         history
                             .branches
-                            .local
-                            .iter()
-                            .filter(|name| Some(*name) != current),
-                    );
-                    for branch in ordered {
-                        if !view::filter_matches(&query, &[branch]) {
-                            continue;
-                        }
-                        matches += 1;
-                        let source = format!("refs/heads/{branch}");
-                        let mut button = egui::Button::selectable(history.source == source, branch)
-                            .min_size(egui::vec2(ui.available_width(), 0.0));
-                        if Some(branch) == current {
-                            button = button.right_text(egui::RichText::new("● current").weak());
-                        }
-                        let response = ui.add(button);
-                        let response = if Some(branch) == current {
-                            response.on_hover_text("Checked-out branch")
-                        } else {
-                            response
-                        };
-                        if response.clicked() {
-                            branch_choice = Some(source);
-                            ui.close();
-                        }
-                    }
-                    if matches == 0 {
-                        ui.weak("No matching branches");
-                    }
-                },
-            )
-            .on_hover_text(if history.source == "HEAD" {
-                branch_label
-            } else {
-                &history.source
-            });
+                            .current
+                            .as_deref()
+                            .unwrap_or("Detached HEAD")
+                    } else {
+                        history
+                            .source
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(&history.source)
+                    };
+                    toolbar_picker(
+                        ui,
+                        "branch_selector",
+                        format!("Branch · {}", compact_label(branch_label, 15)),
+                        0,
+                        |ui, was_open| {
+                            picker_filter(ui, &mut branch_filter, "Filter branches…", !was_open);
+                            let query = view::fold_filter_text(&branch_filter);
+                            let mut matches = 0;
+                            let current = history
+                                .branches
+                                .current
+                                .as_ref()
+                                .filter(|name| history.branches.local.contains(name));
+                            let ordered = current.into_iter().chain(
+                                history
+                                    .branches
+                                    .local
+                                    .iter()
+                                    .filter(|name| Some(*name) != current),
+                            );
+                            for branch in ordered {
+                                if !view::filter_matches(&query, &[branch]) {
+                                    continue;
+                                }
+                                matches += 1;
+                                let source = format!("refs/heads/{branch}");
+                                let mut button =
+                                    egui::Button::selectable(history.source == source, branch)
+                                        .min_size(egui::vec2(ui.available_width(), 0.0));
+                                if Some(branch) == current {
+                                    button =
+                                        button.right_text(egui::RichText::new("● current").weak());
+                                }
+                                let response = ui.add(button);
+                                let response = if Some(branch) == current {
+                                    response.on_hover_text("Checked-out branch")
+                                } else {
+                                    response
+                                };
+                                if response.clicked() {
+                                    branch_choice = Some(source);
+                                    ui.close();
+                                }
+                            }
+                            if matches == 0 {
+                                ui.weak("No matching branches");
+                            }
+                        },
+                    )
+                    .on_hover_text(if history.source == "HEAD" {
+                        branch_label
+                    } else {
+                        &history.source
+                    });
 
-            let (selected_label, revision_hint) = match &viewer.target {
-                git::Target::Worktree => (
-                    "Working tree".into(),
-                    "Working-tree changes (current checkout)".into(),
-                ),
-                git::Target::Branch(name) => (
-                    format!("HEAD → {}", compact_label(name, 14)),
-                    format!("HEAD → {name}"),
-                ),
-                git::Target::Commit(id) => history
-                    .commits
-                    .iter()
-                    .find(|c| &c.id == id)
-                    .map(|c| {
-                        (
-                            format!("Commit {}", c.short_id),
-                            format!("{id} — {}", c.subject),
-                        )
-                    })
-                    .unwrap_or_else(|| (format!("Commit {}", compact_label(id, 8)), id.clone())),
-            };
-            toolbar_picker(ui, "commit_selector", selected_label, 3, |ui, was_open| {
+                    let (selected_label, revision_hint) = match &viewer.target {
+                        git::Target::Worktree => (
+                            "Working tree".into(),
+                            "Working-tree changes (current checkout)".into(),
+                        ),
+                        git::Target::Branch(name) => (
+                            format!("HEAD → {}", compact_label(name, 14)),
+                            format!("HEAD → {name}"),
+                        ),
+                        git::Target::Commit(id) => history
+                            .commits
+                            .iter()
+                            .find(|c| &c.id == id)
+                            .map(|c| {
+                                (
+                                    format!("Commit {}", c.short_id),
+                                    format!("{id} — {}", c.subject),
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                (format!("Commit {}", compact_label(id, 8)), id.clone())
+                            }),
+                    };
+                    toolbar_picker(ui, "commit_selector", selected_label, 3, |ui, was_open| {
                 let width = (ui.ctx().content_rect().width() - 48.0).clamp(220.0, 460.0);
                 ui.set_min_width(width);
                 ui.set_max_width(width);
@@ -1908,21 +1950,16 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                     ui.weak(&c.label);
                 }
             });
-        }
-        let menu_id = ui.id().with("toolbar_trailing");
-        if let Some(line) = viewer.comparison_line() {
-            let width = trailing_space(ui, menu_id).max(80.0);
-            ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&line).weak()).truncate())
-                    .on_hover_text(&line);
-            });
-        }
-        let space = trailing_space(ui, menu_id);
-        if space > 0.0 {
-            ui.add_space(space);
-        }
-        let menu = ui.scope(|ui| view_menu(ui, viewer)).response;
-        remember_trailing_width(ui, menu_id, menu.rect);
+                }
+                if let Some(line) = viewer.comparison_line() {
+                    let width = ui.available_size_before_wrap().x.max(120.0);
+                    ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&line).weak()).truncate())
+                            .on_hover_text(&line);
+                    });
+                }
+            },
+        );
     });
     if let Some(error) = &viewer.history_error {
         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -1965,12 +2002,36 @@ fn sidebar_divider(ctx: &egui::Context) -> egui::Response {
         .inner
 }
 
+/// The default proportional font lacks arrows and other symbols used in the
+/// UI (→ ↑ ↓ ● ◐); fall back to the bundled monospace font for those glyphs.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let monospace = fonts
+        .families
+        .get(&egui::FontFamily::Monospace)
+        .and_then(|family| family.first())
+        .cloned();
+    if let (Some(monospace), Some(proportional)) = (
+        monospace,
+        fonts.families.get_mut(&egui::FontFamily::Proportional),
+    ) && !proportional.contains(&monospace)
+    {
+        proportional.push(monospace);
+    }
+    ctx.set_fonts(fonts);
+}
+
 fn draw(
     mut contexts: EguiContexts,
     mut viewer: NonSendMut<Viewer>,
     mut store: ResMut<SettingsStore>,
+    mut fonts_ready: Local<bool>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
+    if !*fonts_ready {
+        install_fonts(ctx);
+        *fonts_ready = true;
+    }
     viewer.poll();
     let focused = ctx.input(|input| input.raw.focused);
     viewer.schedule_refresh(focused, Instant::now());

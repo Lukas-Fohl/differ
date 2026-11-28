@@ -359,13 +359,18 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
     let marker = spec
         .marker
         .map(|text| painter.layout_no_wrap(text.into(), small.clone(), weak));
-    let text = painter.layout_job(spec.text);
     let button_width = if spec.button.is_some() { height } else { 0.0 };
     let right_width = stats.as_ref().map_or(0.0, |g| g.size().x + gap)
         + marker.as_ref().map_or(0.0, |g| g.size().x + gap)
         + button_width;
-    let needed = pad * 2.0 + caret_width + text.size().x + gap + right_width;
-    let width = (right_edge - ui.cursor().left()).max(needed);
+    // Rows always fit the pane: long names are truncated with an ellipsis so
+    // the counts and the stage button stay visible.
+    let width = (right_edge - ui.cursor().left()).max(height);
+    let mut job = spec.text;
+    job.wrap = egui::text::TextWrapping::truncate_at_width(
+        (width - pad * 2.0 - caret_width - gap - right_width).max(16.0),
+    );
+    let text = painter.layout_job(job);
     let (_, rect) = ui.allocate_space(egui::vec2(width, height));
     let response = ui.interact(rect, id, egui::Sense::click());
     crate::keys::reveal_if_requested(&response, spec.selected);
@@ -826,22 +831,24 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
 }
 
 fn filter_field(ui: &mut egui::Ui, query: &mut String) {
+    // Right-to-left so the clear button is placed first and the text field
+    // takes exactly the remaining width; the row never exceeds the pane.
     ui.horizontal(|ui| {
-        let clear_width = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
-        let response = ui.add(
-            egui::TextEdit::singleline(query)
-                .id(egui::Id::new("sidebar_filter"))
-                .hint_text("Filter files…")
-                .desired_width((ui.available_width() - clear_width).max(40.0)),
-        );
-        if ui
-            .add_enabled(!query.is_empty(), egui::Button::new("×").small())
-            .on_hover_text("Clear filter")
-            .clicked()
-        {
-            query.clear();
-            response.request_focus();
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let clear = ui
+                .add_enabled(!query.is_empty(), egui::Button::new("×").small())
+                .on_hover_text("Clear filter");
+            let response = ui.add(
+                egui::TextEdit::singleline(query)
+                    .id(egui::Id::new("sidebar_filter"))
+                    .hint_text("Filter files…")
+                    .desired_width(ui.available_width()),
+            );
+            if clear.clicked() {
+                query.clear();
+                response.request_focus();
+            }
+        });
     });
 }
 
@@ -885,7 +892,7 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
         selected: viewer.selected,
         ..Default::default()
     };
-    egui::ScrollArea::both()
+    egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let right_edge = ui.max_rect().right();
