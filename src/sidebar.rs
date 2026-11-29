@@ -622,8 +622,8 @@ fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, na
         if let Some(button) = &button {
             ui.weak(match &button.disabled {
                 Some(reason) => reason.as_str(),
-                None if file.staged => "Double-click or press − to unstage this file",
-                None => "Double-click or press + to stage this entire file",
+                None if file.staged => "Double-click, or use the − button, to unstage this file",
+                None => "Double-click, or use the + button, to stage this entire file",
             });
         }
     });
@@ -690,8 +690,10 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
                     disabled: Some(reason),
                     ..
                 }) => reason.as_str(),
-                Some(_) if cx.staged => "Click to expand or collapse · − unstages the folder",
-                Some(_) => "Click to expand or collapse · + stages the folder",
+                Some(_) if cx.staged => {
+                    "Click to expand or collapse; use the − button to unstage the folder"
+                }
+                Some(_) => "Click to expand or collapse; use the + button to stage the folder",
                 None => "Click to expand or collapse",
             });
         });

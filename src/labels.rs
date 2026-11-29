@@ -72,6 +72,29 @@ pub fn comparison_line(target: &Target, c: &Comparison, info: RevisionInfo) -> S
     }
 }
 
+/// A short form of [`comparison_line`] without commit ids or subjects, for
+/// narrow toolbars, e.g. `HEAD → Working tree` or `main → feature/x`.
+pub fn comparison_line_short(target: &Target, c: &Comparison, info: RevisionInfo) -> String {
+    if c.working_tree {
+        return "HEAD → Working tree".to_owned();
+    }
+    match target {
+        Target::Branch(name) => format!(
+            "{} → {}",
+            info.current_branch.unwrap_or("HEAD"),
+            branch_name(name)
+        ),
+        _ => {
+            let new = short_id(&c.new);
+            if is_empty_tree(&c.old) {
+                format!("Empty tree → {new}")
+            } else {
+                format!("{new}^ → {new}")
+            }
+        }
+    }
+}
+
 /// Headings for the old and new columns of a side-by-side diff.
 pub fn column_labels(target: &Target, c: &Comparison, file: &ChangedFile) -> (String, String) {
     if c.working_tree {
@@ -198,6 +221,58 @@ mod tests {
             comparison_line(&target, &root, RevisionInfo::default()),
             "Empty tree → a1b2c3d"
         );
+    }
+
+    #[test]
+    fn short_comparison_lines_drop_ids_and_subjects() {
+        let info = RevisionInfo {
+            current_branch: Some("main"),
+            head: Some("a1b2c3d4e5f6"),
+            subject: Some("Fix bug"),
+        };
+        let worktree = comparison("INDEX", "WORKTREE", true);
+        assert_eq!(
+            comparison_line_short(&Target::Worktree, &worktree, info),
+            "HEAD → Working tree"
+        );
+        let branch = comparison("a1b2c3d4e5f6", "9f8e7d6c5b4a", false);
+        assert_eq!(
+            comparison_line_short(
+                &Target::Branch("refs/heads/feature/x".into()),
+                &branch,
+                info
+            ),
+            "main → feature/x"
+        );
+        assert_eq!(
+            comparison_line_short(
+                &Target::Branch("feature/x".into()),
+                &branch,
+                RevisionInfo::default()
+            ),
+            "HEAD → feature/x"
+        );
+        let target = Target::Commit("a1b2c3d4e5f6".into());
+        let commit = comparison("0123456789", "a1b2c3d4e5f6", false);
+        assert_eq!(
+            comparison_line_short(&target, &commit, info),
+            "a1b2c3d^ → a1b2c3d"
+        );
+        let root = comparison(EMPTY_TREES[0], "a1b2c3d4e5f6", false);
+        assert_eq!(
+            comparison_line_short(&target, &root, info),
+            "Empty tree → a1b2c3d"
+        );
+        for (target, c) in [
+            (Target::Worktree, &worktree),
+            (Target::Branch("feature/x".into()), &branch),
+            (target.clone(), &commit),
+        ] {
+            assert!(
+                comparison_line_short(&target, c, info).len()
+                    <= comparison_line(&target, c, info).len()
+            );
+        }
     }
 
     #[test]

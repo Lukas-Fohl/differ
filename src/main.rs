@@ -25,11 +25,12 @@ use std::{
 struct Prepared {
     diff: FileDiff,
     layouts: [Vec<view::DisplayRow>; 4],
-    width: usize,
     /// Displayed width in characters of every diff line, for soft wrapping.
     line_widths: Vec<usize>,
     /// Lines usable as `@@ … @@ fn name` context on gap rows.
     functions: Vec<usize>,
+    /// Digits of the largest line number, to size the line-number gutter.
+    number_digits: usize,
     decorations: OnceLock<Decorations>,
     decorating: AtomicBool,
 }
@@ -55,14 +56,14 @@ impl Prepared {
             .iter()
             .map(|r| view::display_width(&r.text))
             .collect();
-        let width = line_widths.iter().copied().max().unwrap_or(0);
         let functions = view::function_lines(&diff.rows);
+        let number_digits = view::line_number_digits(&diff.rows);
         Self {
             diff,
             layouts,
-            width,
             line_widths,
             functions,
+            number_digits,
             decorations: OnceLock::new(),
             decorating: AtomicBool::new(false),
         }
@@ -299,6 +300,12 @@ struct Viewer {
     expansions: HashMap<egui::Id, Expansion>,
     /// Cumulative visual-line offsets of the wrapped layout last shown.
     wrap_cache: Option<(WrapKey, Arc<Vec<usize>>)>,
+    /// Widest line (in characters) of the layout last shown, keyed by the
+    /// prepared file and the layout's storage and length.
+    row_width_cache: Option<((usize, usize, usize), usize)>,
+    /// Widget id of the toolbar's revision picker, so the empty state can
+    /// open it.
+    revision_picker: Option<egui::Id>,
     /// Top row of the code view last frame, to keep it in place when
     /// wrapping, zoom, or the wrap width changes the row geometry.
     code_anchor: Option<CodeAnchor>,
@@ -523,6 +530,8 @@ impl Viewer {
             system_light: None,
             expansions: HashMap::new(),
             wrap_cache: None,
+            row_width_cache: None,
+            revision_picker: None,
             code_anchor: None,
         }
     }
@@ -549,6 +558,18 @@ impl Viewer {
 
     /// Plain-language description of the current comparison.
     fn comparison_line(&self) -> Option<String> {
+        self.describe_comparison(labels::comparison_line)
+    }
+
+    /// Short form of [`Self::comparison_line`] for narrow toolbars.
+    fn comparison_line_short(&self) -> Option<String> {
+        self.describe_comparison(labels::comparison_line_short)
+    }
+
+    fn describe_comparison(
+        &self,
+        describe: fn(&git::Target, &Comparison, labels::RevisionInfo) -> String,
+    ) -> Option<String> {
         let c = self.comparison.as_ref()?;
         let history = self.history.as_ref();
         let current_branch = history.and_then(|h| h.branches.current.as_deref());
@@ -563,7 +584,7 @@ impl Viewer {
         let subject = history
             .and_then(|h| h.commits.iter().find(|commit| commit.id == c.new))
             .map(|commit| commit.subject.as_str());
-        Some(labels::comparison_line(
+        Some(describe(
             &self.target,
             c,
             labels::RevisionInfo {
@@ -1365,6 +1386,135 @@ fn open_project(viewer: &mut Viewer, repo: std::path::PathBuf) {
     viewer.reload(None, false);
 }
 
+/// Most recent projects that still exist, excluding the open one.
+fn other_recent_projects(viewer: &Viewer, limit: usize) -> Vec<std::path::PathBuf> {
+    let current = viewer.comparison.as_ref().map(|c| &c.repo);
+    viewer
+        .settings
+        .recent_repos
+        .iter()
+        .filter(|repo| Some(*repo) != current && repo.is_dir())
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+/// A calm, centered panel for a comparison without changes, with quick
+/// actions: pick other revisions or open a recent project.
+fn empty_state(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
+    use egui::AtomExt;
+    let recent = other_recent_projects(viewer, 5);
+    let home = home_directory();
+    let panel_width = ui.available_width().min(400.0);
+    let margin = 20.0;
+    let inner_width = (panel_width - 2.0 * margin).max(0.0);
+    let mut open = None;
+    let mut open_picker = false;
+    let mut back_to_worktree = false;
+    ui.add_space((ui.available_height() * 0.18).min(160.0));
+    ui.vertical_centered(|ui| {
+        egui::Frame::new()
+            .fill(ui.visuals().panel_fill)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(10)
+            .inner_margin(egui::Margin::same(margin as i8))
+            .show(ui, |ui| {
+                ui.set_width(inner_width);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("No changes").heading().strong());
+                    ui.add_space(2.0);
+                    ui.weak(if c.working_tree {
+                        "The working tree matches HEAD: nothing is staged or modified."
+                    } else {
+                        "These revisions have identical file trees."
+                    });
+                });
+                ui.add_space(14.0);
+                let full = egui::vec2(inner_width, 0.0);
+                if viewer.history.is_some() {
+                    let button = ui
+                        .add(
+                            egui::Button::new("Compare with a branch or commit…")
+                                .fill(ui.visuals().selection.bg_fill)
+                                .truncate()
+                                .min_size(full),
+                        )
+                        .on_hover_text("Open the revision picker in the toolbar");
+                    open_picker = button.clicked();
+                    ui.add_space(2.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Or use the Branch and revision menus in the toolbar.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    });
+                }
+                if !c.working_tree
+                    && ui
+                        .add(
+                            egui::Button::new("Back to working-tree changes")
+                                .truncate()
+                                .min_size(full),
+                        )
+                        .on_hover_text("Show staged and unstaged changes of the checkout")
+                        .clicked()
+                {
+                    back_to_worktree = true;
+                }
+                if !recent.is_empty() {
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new("RECENT PROJECTS")
+                            .small()
+                            .strong()
+                            .weak(),
+                    );
+                    ui.add_space(2.0);
+                    for repo in &recent {
+                        let name = repo
+                            .file_name()
+                            .unwrap_or(repo.as_os_str())
+                            .to_string_lossy()
+                            .into_owned();
+                        let button = egui::Button::new((
+                            egui::RichText::new(compact_label(&name, 28)).strong(),
+                            egui::RichText::new(projects::shorten_home(repo, &home))
+                                .weak()
+                                .small()
+                                .atom_shrink(true),
+                        ))
+                        .truncate()
+                        .min_size(full);
+                        if ui
+                            .add(button)
+                            .on_hover_text(repo.to_string_lossy())
+                            .clicked()
+                        {
+                            open = Some(repo.clone());
+                        }
+                    }
+                }
+            });
+    });
+    if let Some(id) = viewer.revision_picker.filter(|_| open_picker) {
+        // Same id egui's ComboBox uses for its popup state.
+        egui::Popup::open_id(ui.ctx(), id.with("popup"));
+        ui.ctx().request_repaint();
+    }
+    if back_to_worktree {
+        viewer.target = git::Target::Worktree;
+        let source = viewer.history_source.clone();
+        viewer.reload(source, false);
+    }
+    if let Some(repo) = open {
+        open_project(viewer, repo);
+    }
+}
+
 /// The Recent section of the Project menu; returns a project to open.
 fn recent_projects(ui: &mut egui::Ui, viewer: &mut Viewer) -> Option<std::path::PathBuf> {
     if viewer.settings.recent_repos.is_empty() {
@@ -1576,23 +1726,23 @@ fn diff_header(
                             egui::Align::Center,
                         );
                 }
+                // The sidebar section shows which side this is; spell it
+                // out on hover instead of in a chip.
+                let hover = if !c.working_tree {
+                    full_path.to_string()
+                } else if file.staged {
+                    format!("{full_path}\nStaged: HEAD → index")
+                } else {
+                    format!("{full_path}\nUnstaged: index → working tree")
+                };
                 ui.add(egui::Label::new(job).truncate())
-                    .on_hover_text(full_path.as_ref());
+                    .on_hover_text(hover);
             });
         });
     });
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        if c.working_tree {
-            header_chip(ui, if file.staged { "Staged" } else { "Unstaged" }, weak).on_hover_text(
-                if file.staged {
-                    "HEAD to index"
-                } else {
-                    "Index to working tree"
-                },
-            );
-        }
         if let Some(text) = labels::status_chip(file) {
             let status = if file.untracked {
                 'A'
@@ -1846,27 +1996,44 @@ fn toolbar_picker(
         )
         .size()
         .x;
+    // Size to the label, up to a share of the toolbar that grows with the
+    // window; longer labels are elided with "…" (callers add hover text).
+    let row_width = ui.max_rect().width();
+    let max_width = picker_max_width(row_width);
     let width =
         (label_width + spacing.button_padding.x * 2.0 + spacing.icon_spacing + spacing.icon_width)
             .ceil()
-            .min(132.0)
-            .min(ui.max_rect().width());
+            .min(max_width);
     ui.allocate_ui_with_layout(
         egui::vec2(width, ui.spacing().interact_size.y),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             let was_open = egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(id));
+            // No minimum width: the button hugs the (possibly elided) label,
+            // so the arrow always sits right after it.
             egui::ComboBox::from_id_salt(id)
-                .width(width)
+                .width(0.0)
                 .truncate()
                 .selected_text(label)
                 .height(picker_height(ui, extra_rows))
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show_ui(ui, |ui| contents(ui, was_open))
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(PICKER_POPUP_MIN_WIDTH.min(row_width));
+                    contents(ui, was_open)
+                })
                 .response
         },
     )
     .inner
+}
+
+/// Narrowest popup of a toolbar picker, whose button may be much narrower.
+const PICKER_POPUP_MIN_WIDTH: f32 = 180.0;
+
+/// Widest a toolbar picker button may grow in a toolbar row of `row_width`:
+/// about 30% of the row, but never below what the old fixed cap allowed.
+fn picker_max_width(row_width: f32) -> f32 {
+    (row_width * 0.3).max(132.0).min(row_width).max(0.0)
 }
 
 /// One commit picker entry: `hash  subject…  author · 2d ago`, with full details on hover.
@@ -1912,8 +2079,10 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             view_menu(ui, viewer);
         });
+        // Top-aligned: a centered wrapping layout centers its first row in
+        // the whole window height once a second row is needed.
         ui.with_layout(
-            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+            egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
             |ui| {
                 project_menu(ui, viewer);
                 if let Some(history) = &viewer.history {
@@ -1932,7 +2101,7 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                     toolbar_picker(
                         ui,
                         "branch_selector",
-                        format!("Branch · {}", compact_label(branch_label, 15)),
+                        format!("Branch · {branch_label}"),
                         0,
                         |ui, was_open| {
                             picker_filter(ui, &mut branch_filter, "Filter branches…", !was_open);
@@ -1991,7 +2160,7 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                             "Working-tree changes (current checkout)".into(),
                         ),
                         git::Target::Branch(name) => (
-                            format!("HEAD → {}", compact_label(name, 14)),
+                            format!("HEAD → {name}"),
                             format!("HEAD → {name}"),
                         ),
                         git::Target::Commit(id) => history
@@ -2008,7 +2177,7 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                                 (format!("Commit {}", compact_label(id, 8)), id.clone())
                             }),
                     };
-                    toolbar_picker(ui, "commit_selector", selected_label, 3, |ui, was_open| {
+                    let revision_picker = toolbar_picker(ui, "commit_selector", selected_label, 3, |ui, was_open| {
                 let width = (ui.ctx().content_rect().width() - 48.0).clamp(220.0, 460.0);
                 ui.set_min_width(width);
                 ui.set_max_width(width);
@@ -2066,13 +2235,47 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                     ui.weak(&c.label);
                 }
             });
+                    viewer.revision_picker = Some(revision_picker.id);
                 }
                 if let Some(line) = viewer.comparison_line() {
-                    let width = ui.available_size_before_wrap().x.max(120.0);
-                    ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&line).weak()).truncate())
+                    // The pickers already name the branch: when the full line
+                    // does not fit, prefer `HEAD → Working tree` over eliding,
+                    // and move to a row of its own before eliding much.
+                    let text_width = |text: &str| {
+                        ui.painter()
+                            .layout_no_wrap(
+                                text.to_owned(),
+                                egui::TextStyle::Body.resolve(ui.style()),
+                                egui::Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x
+                    };
+                    let short = viewer
+                        .comparison_line_short()
+                        .unwrap_or_else(|| line.clone());
+                    let remaining = ui.available_size_before_wrap().x;
+                    let width = if text_width(&short).min(120.0) <= remaining {
+                        remaining
+                    } else {
+                        // Wider than what is left, so egui starts a new row.
+                        ui.max_rect().width()
+                    };
+                    let shown = if text_width(&line) <= width {
+                        &line
+                    } else {
+                        &short
+                    };
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(shown).weak()).truncate(),
+                            )
                             .on_hover_text(&line);
-                    });
+                        },
+                    );
                 }
             },
         );
@@ -2274,12 +2477,7 @@ fn draw(
                 ui.heading("Select a file");
                 return;
             }
-            ui.heading("No changes");
-            ui.label(if c.working_tree {
-                "No staged or unstaged changes."
-            } else {
-                "These revisions have identical file trees."
-            });
+            empty_state(ui, &mut viewer, &c);
             return;
         };
         let file = &c.files[index];
@@ -2335,9 +2533,34 @@ fn draw(
         } else {
             (ui.available_width(), ui.available_width())
         };
-        let content_width = (prepared.width as f32 * 8.5 + 140.0) * zoom;
+        let font = egui::FontId::monospace(13.0 * zoom);
+        let glyph = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'M')).max(1.0);
+        let digits = prepared.number_digits;
+        // Scroll horizontally only as far as the widest line in this layout.
+        let widest = {
+            let key = (
+                Arc::as_ptr(&prepared) as usize,
+                rows.as_ptr() as usize,
+                rows.len(),
+            );
+            match viewer.row_width_cache {
+                Some((cached, widest)) if cached == key => widest,
+                _ => {
+                    let widest = view::max_row_width(rows, &prepared.line_widths);
+                    viewer.row_width_cache = Some((key, widest));
+                    widest
+                }
+            }
+        };
+        let column_width = ((viewport_width - SPLIT_COLUMN_GAP) / 2.0).max(0.0);
+        let content_width = gutter_width(
+            if split { column_width } else { viewport_width },
+            !split,
+            glyph,
+            digits,
+        ) + (widest as f32 + 2.0) * glyph;
         let width = if split {
-            ((viewport_width - SPLIT_COLUMN_GAP) / 2.0).max(0.0)
+            column_width
         } else if wrap {
             viewport_width
         } else {
@@ -2346,9 +2569,7 @@ fn draw(
         // When wrapping, rows have variable height: wrap at a whole number of
         // monospace glyphs and lay rows out by cumulative visual-line offsets.
         let wrap_geometry = wrap.then(|| {
-            let font = egui::FontId::monospace(13.0 * zoom);
-            let glyph = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'M')).max(1.0);
-            let text_width = (width - gutter_width(width, !split, zoom) - 4.0).max(glyph);
+            let text_width = (width - gutter_width(width, !split, glyph, digits) - 4.0).max(glyph);
             let chars = ((text_width / glyph).floor() as usize).max(1);
             let geometry = Wrap {
                 max_width: (chars as f32 + 0.5) * glyph,
@@ -3137,11 +3358,46 @@ fn restore_code_scroll(scroll: egui::ScrollArea, offset: Option<f32>) -> egui::S
 }
 
 /// Width of the line-number gutter at the start of a code cell.
-fn gutter_width(cell_width: f32, inline: bool, zoom: f32) -> f32 {
+fn gutter_width(cell_width: f32, inline: bool, glyph: f32, digits: usize) -> f32 {
+    gutter(cell_width, inline, glyph, digits).width
+}
+
+/// Horizontal layout of a code cell's line-number gutter, relative to the
+/// cell's left edge: right edges of the old and new line numbers (inline
+/// shows both; side by side only `new_right`), and the `+`/`−` marker.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Gutter {
+    old_right: f32,
+    new_right: f32,
+    marker: f32,
+    width: f32,
+}
+
+/// Size the gutter for `digits`-digit line numbers in a monospace font whose
+/// glyphs are `glyph` wide. Side-by-side gutters take at most 60% of a cell.
+fn gutter(cell_width: f32, inline: bool, glyph: f32, digits: usize) -> Gutter {
+    let numbers = digits.max(1) as f32 * glyph;
+    let pad = glyph;
     if inline {
-        120.0 * zoom
-    } else {
-        (70.0 * zoom).min(cell_width * 0.6)
+        let old_right = pad + numbers;
+        let new_right = old_right + 1.5 * glyph + numbers;
+        let marker = new_right + glyph;
+        return Gutter {
+            old_right,
+            new_right,
+            marker,
+            width: marker + 2.5 * glyph,
+        };
+    }
+    let new_right = pad + numbers;
+    let marker = new_right + glyph;
+    let width = marker + 2.5 * glyph;
+    let scale = (cell_width * 0.6 / width).clamp(0.0, 1.0);
+    Gutter {
+        old_right: new_right * scale,
+        new_right: new_right * scale,
+        marker: marker * scale,
+        width: width * scale,
     }
 }
 
@@ -3290,26 +3546,28 @@ fn cell(
     } else {
         egui::Color32::from_gray(120)
     };
-    let gutter_width = gutter_width(rect.width(), inline, zoom);
+    let glyph = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'M')).max(1.0);
+    let gutter = gutter(rect.width(), inline, glyph, prepared.number_digits);
+    let gutter_width = gutter.width;
     // Wrapped rows keep their line numbers beside the first visual line.
     let center = wrap.map_or(rect.center().y, |wrap| rect.top() + wrap.line_height / 2.0);
     if inline {
         ui.painter().text(
-            egui::pos2(rect.left() + 42.0 * zoom, center),
+            egui::pos2(rect.left() + gutter.old_right, center),
             egui::Align2::RIGHT_CENTER,
             row.old.map_or_else(String::new, |n| n.to_string()),
             font.clone(),
             color,
         );
         ui.painter().text(
-            egui::pos2(rect.left() + 88.0 * zoom, center),
+            egui::pos2(rect.left() + gutter.new_right, center),
             egui::Align2::RIGHT_CENTER,
             row.new.map_or_else(String::new, |n| n.to_string()),
             font.clone(),
             color,
         );
         ui.painter().text(
-            egui::pos2(rect.left() + 96.0 * zoom, center),
+            egui::pos2(rect.left() + gutter.marker, center),
             egui::Align2::LEFT_CENTER,
             prefix,
             font.clone(),
@@ -3318,14 +3576,14 @@ fn cell(
     } else {
         let line_number = if right { row.new } else { row.old };
         ui.painter().text(
-            egui::pos2(rect.left() + (48.0 / 70.0) * gutter_width, center),
+            egui::pos2(rect.left() + gutter.new_right, center),
             egui::Align2::RIGHT_CENTER,
             line_number.map_or_else(String::new, |n| n.to_string()),
             font.clone(),
             color,
         );
         ui.painter().text(
-            egui::pos2(rect.left() + (56.0 / 70.0) * gutter_width, center),
+            egui::pos2(rect.left() + gutter.marker, center),
             egui::Align2::LEFT_CENTER,
             prefix,
             font.clone(),
@@ -4409,6 +4667,44 @@ mod presentation_tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn gutter_fits_line_numbers_and_keeps_markers_aligned() {
+        let glyph = 8.0;
+        for digits in 1..=6 {
+            let inline = gutter(1000.0, true, glyph, digits);
+            let numbers = digits as f32 * glyph;
+            // Both number columns fit their digits without overlapping.
+            assert!(inline.old_right >= numbers);
+            assert!(inline.new_right - inline.old_right >= numbers + glyph);
+            // The marker follows the numbers and the text follows the marker.
+            assert!(inline.marker >= inline.new_right);
+            assert!(inline.width >= inline.marker + 2.0 * glyph);
+            assert_eq!(gutter_width(1000.0, true, glyph, digits), inline.width);
+
+            let split = gutter(1000.0, false, glyph, digits);
+            assert!(split.new_right >= numbers);
+            assert!(split.marker >= split.new_right);
+            assert!(split.width >= split.marker + 2.0 * glyph);
+        }
+        // Wider numbers widen the gutter; tiny files get a narrow one.
+        assert!(gutter(1000.0, true, glyph, 2).width < gutter(1000.0, true, glyph, 5).width);
+        assert!(gutter(1000.0, true, glyph, 3).width < 120.0);
+        // Side by side never takes more than 60% of a narrow column.
+        let narrow = gutter(40.0, false, glyph, 5);
+        assert!(narrow.width <= 24.0 + f32::EPSILON);
+        assert!(narrow.marker <= narrow.width && narrow.new_right <= narrow.marker);
+    }
+
+    #[test]
+    fn toolbar_pickers_grow_with_the_toolbar() {
+        assert_eq!(picker_max_width(300.0), 132.0);
+        assert_eq!(picker_max_width(1000.0), 300.0);
+        assert!(picker_max_width(2000.0) > picker_max_width(1000.0));
+        // Never wider than the row itself.
+        assert_eq!(picker_max_width(100.0), 100.0);
+        assert_eq!(picker_max_width(0.0), 0.0);
     }
 
     #[test]
