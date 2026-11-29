@@ -355,17 +355,30 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
         );
     }
     let painter = ui.painter().clone();
-    let stats = (!stats.is_empty()).then(|| painter.layout_job(stats));
-    let marker = spec
+    let mut stats = (!stats.is_empty()).then(|| painter.layout_job(stats));
+    let body = egui::TextStyle::Button.resolve(ui.style());
+    let mut marker = spec
         .marker
-        .map(|text| painter.layout_no_wrap(text.into(), small.clone(), weak));
+        .map(|text| painter.layout_no_wrap(text.into(), body, weak));
     let button_width = if spec.button.is_some() { height } else { 0.0 };
-    let right_width = stats.as_ref().map_or(0.0, |g| g.size().x + gap)
-        + marker.as_ref().map_or(0.0, |g| g.size().x + gap)
-        + button_width;
-    // Rows always fit the pane: long names are truncated with an ellipsis so
-    // the counts and the stage button stay visible.
+    // Rows always fit the pane: long names are truncated with an ellipsis.
+    // When the pane is too narrow, drop the marker and then the counts so the
+    // name keeps a readable minimum width.
     let width = (right_edge - ui.cursor().left()).max(height);
+    let min_text = ui.text_style_height(&egui::TextStyle::Button) * 4.0;
+    let fixed = pad * 2.0 + caret_width + gap + button_width;
+    let extras = |stats: &Option<std::sync::Arc<egui::Galley>>,
+                  marker: &Option<std::sync::Arc<egui::Galley>>| {
+        stats.as_ref().map_or(0.0, |g| g.size().x + gap)
+            + marker.as_ref().map_or(0.0, |g| g.size().x + gap)
+    };
+    if width - fixed - extras(&stats, &marker) < min_text {
+        marker = None;
+    }
+    if width - fixed - extras(&stats, &marker) < min_text {
+        stats = None;
+    }
+    let right_width = extras(&stats, &marker) + button_width;
     let mut job = spec.text;
     job.wrap = egui::text::TextWrapping::truncate_at_width(
         (width - pad * 2.0 - caret_width - gap - right_width).max(16.0),
@@ -597,7 +610,7 @@ fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, na
             caret: None,
             reserve_caret: !cx.flat,
             text: file_label(ui, status, name),
-            marker: partial.then_some("partial"),
+            marker: partial.then_some("◐"),
             totals: totals(cx.c, [index]),
             selected,
             dim: false,
