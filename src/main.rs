@@ -222,6 +222,8 @@ fn refresh(request: &RefreshRequest) -> Result<RefreshResult, String> {
 enum Event {
     Refreshed(u64, Option<FileKey>, Result<RefreshResult, String>),
     Staging(u64, git::ChangedFile, Result<(), String>),
+    /// A change block was staged or unstaged; the file entry to follow.
+    HunkStaging(u64, FileKey, Result<(), String>),
     Comparison(u64, git::Target, Result<Arc<Comparison>, String>),
     History(u64, Result<History, String>),
     File(u64, usize, Result<Arc<Prepared>, String>),
@@ -230,6 +232,14 @@ enum Event {
 enum Request {
     Refresh(RefreshRequest),
     ToggleStaging(u64, std::path::PathBuf, Vec<git::ChangedFile>),
+    /// Stage or unstage one change block (diff line range) of a file.
+    StageHunk(
+        u64,
+        Arc<Comparison>,
+        usize,
+        Arc<Prepared>,
+        std::ops::Range<usize>,
+    ),
     File(u64, usize, Arc<Comparison>, git::LoadOptions),
     Reload {
         generation: u64,
@@ -279,6 +289,8 @@ struct Viewer {
     show_shortcuts: bool,
     change_jump: Option<bool>,
     change_cursor: Option<((egui::Id, bool, bool), usize)>,
+    /// `h` was pressed: stage or unstage the current change block.
+    hunk_key: bool,
     advance_to: Option<FileKey>,
     toasts: toast::Toasts,
     /// OS theme reported by the window system (`Some(true)` = light).
@@ -393,6 +405,12 @@ impl Viewer {
                             let _ = events_tx.send(Event::Staging(generation, file, result));
                         }
                     }
+                    Request::StageHunk(generation, comparison, index, prepared, block) => {
+                        let result =
+                            git::stage_change_block(&comparison, index, &prepared.diff.rows, block);
+                        let file = file_key(&comparison.files[index]);
+                        let _ = events_tx.send(Event::HunkStaging(generation, file, result));
+                    }
                     Request::Reload {
                         generation,
                         repo,
@@ -499,6 +517,7 @@ impl Viewer {
             show_shortcuts: false,
             change_jump: None,
             change_cursor: None,
+            hunk_key: false,
             advance_to: None,
             toasts: toast::Toasts::default(),
             system_light: None,
@@ -638,6 +657,61 @@ impl Viewer {
                 self.staging_pending = true;
                 self.advance_to = advance_to;
             }
+            Err(_) => self.staging_error = Some("Repository worker is unavailable".into()),
+        }
+    }
+
+    /// Why change blocks of `file` cannot be staged one by one right now.
+    fn hunk_unavailable(&self, file: &git::ChangedFile) -> Option<&'static str> {
+        if let Some(reason) = git::hunk_staging_unavailable(file) {
+            Some(reason)
+        } else if self.settings.ignore_whitespace {
+            Some("Turn off Ignore whitespace to stage individual hunks")
+        } else if self.staging_in_progress() {
+            Some("Updating staging area…")
+        } else if self.refresh_error.is_some() {
+            Some("Reload the repository before staging")
+        } else {
+            None
+        }
+    }
+
+    /// Stage (unstaged entry) or unstage (staged entry) the change block
+    /// `block` of `prepared`'s diff lines. The view stays on the same entry.
+    fn stage_hunk(
+        &mut self,
+        index: usize,
+        prepared: &Arc<Prepared>,
+        block: std::ops::Range<usize>,
+    ) {
+        let Some(comparison) = self.comparison.clone() else {
+            return;
+        };
+        let Some(file) = comparison
+            .files
+            .get(index)
+            .filter(|_| comparison.working_tree)
+        else {
+            return;
+        };
+        if let Some(reason) = self.hunk_unavailable(file) {
+            self.toasts.info(reason);
+            return;
+        }
+        self.generation += 1;
+        self.latest_generation
+            .store(self.generation, Ordering::Relaxed);
+        self.refresh_pending = false;
+        self.requested.clear();
+        self.staging_error = None;
+        match self.requests.send(Request::StageHunk(
+            self.generation,
+            comparison,
+            index,
+            prepared.clone(),
+            block,
+        )) {
+            Ok(()) => self.staging_pending = true,
             Err(_) => self.staging_error = Some("Repository worker is unavailable".into()),
         }
     }
@@ -819,6 +893,18 @@ impl Viewer {
                             self.advance_to = None;
                             self.staging_error = Some(error);
                         }
+                    }
+                }
+            }
+            Event::HunkStaging(generation, file, result) => {
+                self.staging_pending = false;
+                if generation == self.generation {
+                    match result {
+                        Ok(()) => {
+                            self.follow_file = Some(file);
+                            self.start_refresh(Instant::now());
+                        }
+                        Err(error) => self.staging_error = Some(error),
                     }
                 }
             }
@@ -1585,7 +1671,8 @@ fn actions_menu(
             .add_enabled(!hunks.is_empty(), egui::Button::new("Copy hunk"))
             .on_hover_text("Copy the change block at the top of the view as a patch")
             .on_disabled_hover_text("No changed lines in this file");
-        if let Some(prepared) = prepared.filter(|_| hunk_button.clicked()) {
+        // The diff line at the top of the view.
+        let top_line = |viewer: &Viewer, prepared: &Prepared, ui: &egui::Ui| {
             let split = viewer.settings.split;
             let full = viewer.settings.full;
             let rows = &prepared.layouts[usize::from(split) + 2 * usize::from(full)];
@@ -1595,13 +1682,42 @@ fn actions_menu(
                 .copied()
                 .unwrap_or(0.0);
             let pitch = CODE_ROW_HEIGHT * viewer.settings.code_zoom + ui.spacing().item_spacing.y;
-            let line = overview::top_line(rows, offset, pitch).unwrap_or(0);
+            overview::top_line(rows, offset, pitch).unwrap_or(0)
+        };
+        if let Some(prepared) = prepared.filter(|_| hunk_button.clicked()) {
+            let line = top_line(viewer, prepared, ui);
             if let Some(hunk) = patch::hunk_at(&hunks, line) {
                 ui.ctx()
                     .copy_text(patch::hunk_patch(file, &prepared.diff.rows, hunk));
                 viewer.toasts.info("Copied hunk");
             }
             ui.close();
+        }
+        if c.working_tree {
+            let blocks = prepared
+                .map(|prepared| patch::change_blocks(&prepared.diff.rows))
+                .unwrap_or_default();
+            let unavailable = if blocks.is_empty() {
+                Some("No changed lines in this file")
+            } else {
+                viewer.hunk_unavailable(file)
+            };
+            let label = if file.staged {
+                "Unstage hunk at top"
+            } else {
+                "Stage hunk at top"
+            };
+            let button = ui
+                .add_enabled(unavailable.is_none(), egui::Button::new(label))
+                .on_hover_text("The change block at the top of the view; h acts on the current one")
+                .on_disabled_hover_text(unavailable.unwrap_or_default());
+            if let Some(prepared) = prepared.filter(|_| button.clicked()) {
+                let line = top_line(viewer, prepared, ui);
+                if let Some(block) = patch::hunk_at(&blocks, line) {
+                    viewer.stage_hunk(index, prepared, block);
+                }
+                ui.close();
+            }
         }
         ui.separator();
         let path = c.repo.join(&file.path);
@@ -2325,6 +2441,31 @@ fn draw(
         ) {
             restore_offset = Some(offset);
         }
+        let cursor = viewer
+            .change_cursor
+            .filter(|(key, _)| *key == scroll_key)
+            .map(|(_, row)| row);
+        if std::mem::take(&mut viewer.hunk_key) && c.working_tree {
+            let offset = restore_offset
+                .or_else(|| viewer.scroll_offsets.get(&scroll_key).copied())
+                .unwrap_or(0.0);
+            let (top, bottom) = (row_at(offset), row_at(offset + viewport));
+            match keys::current_block(rows, &prepared.diff, cursor, top, bottom)
+                .and_then(|start| keys::block_lines(rows, &prepared.diff, start))
+            {
+                Some(block) => viewer.stage_hunk(index, &prepared, block),
+                None => viewer.toasts.info("No change block in view"),
+            }
+        }
+        let hunk_buttons = c.working_tree.then(|| HunkButtons {
+            staged: file.staged,
+            whole_file: file.untracked
+                || file.status.starts_with('A')
+                || file.status.starts_with('D'),
+            unavailable: viewer.hunk_unavailable(file),
+            current: cursor,
+            clicked: std::cell::Cell::new(None),
+        });
         let scroll = scroll
             .id_salt(scroll_key)
             .auto_shrink([false, false])
@@ -2341,7 +2482,16 @@ fn draw(
         ) {
             (Some(offsets), Some(geometry)) => scroll.show_viewport(scroll_ui, |ui, viewport| {
                 render_wrapped_rows(
-                    ui, viewport, rows, offsets, split, width, &prepared, zoom, geometry,
+                    ui,
+                    viewport,
+                    rows,
+                    offsets,
+                    split,
+                    width,
+                    &prepared,
+                    zoom,
+                    geometry,
+                    hunk_buttons.as_ref(),
                 )
             }),
             _ => scroll.show_rows(scroll_ui, row_height, rows.len(), |scroll_ui, range| {
@@ -2355,6 +2505,7 @@ fn draw(
                     &prepared,
                     horizontal_offset,
                     zoom,
+                    hunk_buttons.as_ref(),
                 )
             }),
         };
@@ -2427,6 +2578,12 @@ fn draw(
             viewer.reveal_lines(scroll_key.0, &prepared, lines);
             ui.ctx().request_repaint();
         }
+        if let Some(block) = hunk_buttons
+            .and_then(|hunks| hunks.clicked.get())
+            .and_then(|start| keys::block_lines(rows, &prepared.diff, start))
+        {
+            viewer.stage_hunk(index, &prepared, block);
+        }
     });
     let refresh_error = viewer
         .refresh_error
@@ -2448,6 +2605,7 @@ fn draw(
     }
     viewer.pending_scroll = None;
     viewer.change_jump = None;
+    viewer.hunk_key = false;
     keys::shortcuts_window(ctx, &mut viewer.show_shortcuts);
     store.save_changes(&viewer.settings);
     Ok(())
@@ -2529,6 +2687,7 @@ fn set_code_zoom(viewer: &mut Viewer, new_zoom: f32, scroll_key: Option<(egui::I
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_code_rows(
     ui: &mut egui::Ui,
     range: std::ops::Range<usize>,
@@ -2539,14 +2698,22 @@ fn render_code_rows(
     prepared: &Prepared,
     horizontal_offset: f32,
     zoom: f32,
+    hunks: Option<&HunkButtons>,
 ) -> Option<std::ops::Range<usize>> {
-    ui.set_min_width(if split {
+    let row_width = if split {
         width * 2.0 + SPLIT_COLUMN_GAP
     } else {
         width
-    });
+    };
+    ui.set_min_width(row_width);
     let mut reveal = None;
+    let mut drawn = Vec::new();
     for row_index in range {
+        let top_left = ui.cursor().min;
+        drawn.push((
+            row_index,
+            egui::Rect::from_min_size(top_left, egui::vec2(row_width, row_height)),
+        ));
         reveal = render_code_row(
             ui,
             row_index,
@@ -2560,6 +2727,9 @@ fn render_code_rows(
             None,
         )
         .or(reveal);
+    }
+    if let Some(hunks) = hunks {
+        hunk_buttons(ui, hunks, rows, &prepared.diff, &drawn, row_height, zoom);
     }
     reveal
 }
@@ -2577,6 +2747,7 @@ fn render_wrapped_rows(
     prepared: &Prepared,
     zoom: f32,
     wrap: Wrap,
+    hunks: Option<&HunkButtons>,
 ) -> Option<std::ops::Range<usize>> {
     let spacing = ui.spacing().item_spacing.y;
     let line_height = wrap.line_height;
@@ -2591,12 +2762,14 @@ fn render_wrapped_rows(
     let origin = ui.max_rect().min;
     let mut row_index = code_row_at(viewport.min.y, line_height, spacing, Some(offsets));
     let mut reveal = None;
+    let mut drawn = Vec::new();
     while row_index < rows.len() && top(row_index) < viewport.max.y {
         let height = (offsets[row_index + 1] - offsets[row_index]) as f32 * line_height;
         let rect = egui::Rect::from_min_size(
             origin + egui::vec2(0.0, top(row_index)),
             egui::vec2(row_width, height),
         );
+        drawn.push((row_index, rect));
         reveal = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 render_code_row(
@@ -2616,7 +2789,95 @@ fn render_wrapped_rows(
             .or(reveal);
         row_index += 1;
     }
+    if let Some(hunks) = hunks {
+        hunk_buttons(ui, hunks, rows, &prepared.diff, &drawn, line_height, zoom);
+    }
     reveal
+}
+
+/// Per-hunk staging controls drawn over the code rows (working tree only).
+struct HunkButtons {
+    /// The viewed entry is the Staged section's: its blocks are unstaged.
+    staged: bool,
+    /// New, deleted or untracked file: its one block is the whole file.
+    whole_file: bool,
+    /// Why the buttons are disabled, if they are.
+    unavailable: Option<&'static str>,
+    /// Start row of the keyboard-current change block.
+    current: Option<usize>,
+    /// Start row of the block whose button was clicked this frame.
+    clicked: std::cell::Cell<Option<usize>>,
+}
+
+/// Draw a Stage hunk / Unstage hunk button at the right end of the first row
+/// of the hovered and of the keyboard-current change block. `drawn` are the
+/// rows rendered this frame with their rectangles; `line_height` is the
+/// height of a row's first visual line. Drawn after the rows so the button
+/// is on top, while the rest of each row keeps its text selection.
+fn hunk_buttons(
+    ui: &mut egui::Ui,
+    hunks: &HunkButtons,
+    rows: &[view::DisplayRow],
+    diff: &FileDiff,
+    drawn: &[(usize, egui::Rect)],
+    line_height: f32,
+    zoom: f32,
+) {
+    let hovered = drawn
+        .iter()
+        .find(|(_, rect)| ui.rect_contains_pointer(*rect))
+        .and_then(|&(row, _)| keys::block_start_of(rows, diff, row));
+    let mut starts: Vec<usize> = hovered.into_iter().chain(hunks.current).collect();
+    starts.dedup();
+    let label = if hunks.staged {
+        "Unstage hunk"
+    } else {
+        "Stage hunk"
+    };
+    let hover = match (hunks.staged, hunks.whole_file) {
+        (false, false) => "Add this change block to the index (h)",
+        (true, false) => "Remove this change block from the index (h)",
+        (false, true) => "This block is the whole file: stages the file (h)",
+        (true, true) => "This block is the whole file: unstages the file (h)",
+    };
+    let font = egui::FontId::proportional(11.0 * zoom.clamp(0.8, 1.5));
+    for start in starts {
+        let Some(&(_, rect)) = drawn.iter().find(|(row, _)| *row == start) else {
+            continue;
+        };
+        if keys::block_start_of(rows, diff, start) != Some(start) {
+            continue;
+        }
+        let text =
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::WHITE);
+        let size = egui::vec2(
+            text.size().x + 12.0,
+            (line_height - 2.0).clamp(10.0, text.size().y + 4.0),
+        );
+        let right = rect.right().min(ui.clip_rect().right()) - 6.0;
+        let button_rect = egui::Rect::from_min_size(
+            egui::pos2(right - size.x, rect.top() + (line_height - size.y) / 2.0),
+            size,
+        );
+        let fill = ui.visuals().widgets.inactive.bg_fill;
+        let response = ui
+            .add_enabled_ui(hunks.unavailable.is_none(), |ui| {
+                ui.put(
+                    button_rect,
+                    egui::Button::new(egui::RichText::new(label).font(font.clone()))
+                        .fill(fill)
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(4),
+                )
+            })
+            .inner
+            .on_hover_text(hover)
+            .on_disabled_hover_text(hunks.unavailable.unwrap_or_default());
+        if response.clicked() {
+            hunks.clicked.set(Some(start));
+        }
+    }
 }
 
 /// Top of `row` in the code scroll area. `offsets` are cumulative visual
@@ -3608,6 +3869,61 @@ mod refresh_tests {
     }
 
     #[test]
+    fn hunk_staging_stays_on_the_entry_and_keeps_scroll() {
+        let repo = Repo::new();
+        let base: String = (1..=12).map(|n| format!("{n}\n")).collect();
+        repo.write("file", &base);
+        repo.commit();
+        repo.write(
+            "file",
+            &base.replace("2\n", "two\n").replace("11\n", "eleven\n"),
+        );
+        let initial = repo.request(Some(("file".into(), false)));
+        let (mut viewer, requests) = viewer(initial.comparison.clone());
+        let prepared = Arc::new(Prepared::new(
+            git::load_file(&initial.comparison, 0).unwrap(),
+        ));
+        viewer.cache.insert(0, Ok(prepared.clone()));
+        let scroll_key = (file_id(&initial.comparison, 0), false, false);
+        viewer.scroll_offsets.insert(scroll_key, 40.0);
+        let blocks = patch::change_blocks(&prepared.diff.rows);
+        assert_eq!(blocks.len(), 2);
+
+        viewer.settings.ignore_whitespace = true;
+        viewer.stage_hunk(0, &prepared, blocks[0].clone());
+        assert!(requests.try_recv().is_err());
+        viewer.settings.ignore_whitespace = false;
+
+        viewer.stage_hunk(0, &prepared, blocks[0].clone());
+        viewer.stage_hunk(0, &prepared, blocks[1].clone());
+        let Request::StageHunk(generation, c, index, shown, block) = requests.try_recv().unwrap()
+        else {
+            panic!("expected hunk staging request");
+        };
+        assert!(requests.try_recv().is_err(), "staging is single-flight");
+        git::stage_change_block(&c, index, &shown.diff.rows, block).unwrap();
+        viewer.accept(Event::HunkStaging(
+            generation,
+            ("file".into(), false),
+            Ok(()),
+        ));
+        let Request::Refresh(request) = requests.try_recv().unwrap() else {
+            panic!("expected background refresh");
+        };
+        let result = refresh(&request).unwrap();
+        viewer.accept(Event::Refreshed(generation, request.selected, Ok(result)));
+        assert_eq!(viewer.selected_key(), Some(("file".into(), false)));
+        assert!(!viewer.staging_in_progress());
+        let c = viewer.comparison.clone().unwrap();
+        let index = viewer.selected.unwrap();
+        assert_eq!(
+            viewer.pending_scroll,
+            Some(((file_id(&c, index), false, false), 40.0))
+        );
+        assert_eq!(repo.git(&["diff", "--cached", "--numstat"]), "1\t1\tfile");
+    }
+
+    #[test]
     fn revision_filters_survive_refresh_and_loading_older_history() {
         let repo = Repo::new();
         repo.write("file", "first");
@@ -4185,6 +4501,15 @@ mod presentation_tests {
         let ctx = egui::Context::default();
         for (split, wrap) in [(false, false), (true, false), (false, true), (true, true)] {
             let rows = &prepared.layouts[usize::from(split)];
+            let hunks = HunkButtons {
+                staged: split,
+                whole_file: false,
+                unavailable: wrap.then_some("disabled"),
+                current: keys::change_block_starts(rows, &prepared.diff)
+                    .first()
+                    .copied(),
+                clicked: std::cell::Cell::new(None),
+            };
             let _ = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -4204,14 +4529,31 @@ mod presentation_tests {
                             };
                             scroll.show_viewport(ui, |ui, viewport| {
                                 render_wrapped_rows(
-                                    ui, viewport, rows, &offsets, split, 140.0, &prepared, 1.0,
+                                    ui,
+                                    viewport,
+                                    rows,
+                                    &offsets,
+                                    split,
+                                    140.0,
+                                    &prepared,
+                                    1.0,
                                     geometry,
+                                    Some(&hunks),
                                 )
                             });
                         } else {
                             scroll.show_rows(ui, 16.0, rows.len(), |ui, range| {
                                 render_code_rows(
-                                    ui, range, rows, split, 140.0, 16.0, &prepared, 0.0, 1.0,
+                                    ui,
+                                    range,
+                                    rows,
+                                    split,
+                                    140.0,
+                                    16.0,
+                                    &prepared,
+                                    0.0,
+                                    1.0,
+                                    Some(&hunks),
                                 )
                             });
                         }

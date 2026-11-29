@@ -116,6 +116,138 @@ pub fn hunk_patch(file: &ChangedFile, lines: &[DiffLine], range: Range<usize>) -
     file_header(file) + &hunk_text(lines, range)
 }
 
+/// Change blocks: maximal runs of added, removed and note lines that contain
+/// at least one added or removed line. These are the units of hunk staging.
+pub fn change_blocks(lines: &[DiffLine]) -> Vec<Range<usize>> {
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].kind == LineKind::Context {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < lines.len() && lines[index].kind != LineKind::Context {
+            index += 1;
+        }
+        if lines[start..index].iter().any(is_change) {
+            blocks.push(start..index);
+        }
+    }
+    blocks
+}
+
+/// The change block containing diff line `line`, if it is in one.
+pub fn change_block_at(lines: &[DiffLine], line: usize) -> Option<Range<usize>> {
+    lines.get(line).filter(|l| l.kind != LineKind::Context)?;
+    let start = lines[..line]
+        .iter()
+        .rposition(|l| l.kind == LineKind::Context)
+        .map_or(0, |i| i + 1);
+    let end = lines[line..]
+        .iter()
+        .position(|l| l.kind == LineKind::Context)
+        .map_or(lines.len(), |i| line + i);
+    lines[start..end]
+        .iter()
+        .any(is_change)
+        .then_some(start..end)
+}
+
+/// One hunk, with `@@` header, that applies only the changes in `block` of a
+/// diff that has whole-file context (every line of both sides is present).
+///
+/// Changes outside `block` are not part of the patch, so they must be shown
+/// as the side the patch applies to has them. With `reverse` false the patch
+/// is for `git apply` onto the old side: removed lines outside the block are
+/// context and added ones are left out. With `reverse` true it is for
+/// `git apply --reverse` onto the new side: added lines outside the block are
+/// context and removed ones are left out. Up to `context` lines that exist on
+/// that side surround the block, fewer only at the start or end of the file,
+/// so Git's beginning/end anchoring stays correct.
+pub fn block_hunk(
+    lines: &[DiffLine],
+    block: Range<usize>,
+    reverse: bool,
+    context: usize,
+) -> String {
+    // The marker a line gets in the patch, or None when it is left out.
+    let marker = |i: usize| -> Option<char> {
+        let inside = block.contains(&i);
+        match lines[i].kind {
+            LineKind::Context => Some(' '),
+            LineKind::Added if inside => Some('+'),
+            LineKind::Removed if inside => Some('-'),
+            LineKind::Added => reverse.then_some(' '),
+            LineKind::Removed => (!reverse).then_some(' '),
+            LineKind::Note => None,
+        }
+    };
+    let counts = |i: usize| lines[i].kind != LineKind::Note && marker(i) == Some(' ');
+    let (mut low, mut found) = (block.start, 0);
+    while low > 0 && found < context {
+        low -= 1;
+        found += usize::from(counts(low));
+    }
+    let (mut high, mut found) = (block.end, 0);
+    while high < lines.len() && found < context {
+        found += usize::from(counts(high));
+        high += 1;
+    }
+    while lines.get(high).is_some_and(|l| l.kind == LineKind::Note) {
+        high += 1;
+    }
+    let mut body = String::new();
+    let (mut old_count, mut new_count) = (0usize, 0usize);
+    let mut base_start = None;
+    let mut previous_kept = false;
+    for (i, line) in lines.iter().enumerate().take(high).skip(low) {
+        if line.kind == LineKind::Note {
+            // A note belongs to the line before it.
+            if previous_kept {
+                body.push_str(&line.text);
+                body.push('\n');
+            }
+            continue;
+        }
+        let Some(mark) = marker(i) else {
+            previous_kept = false;
+            continue;
+        };
+        previous_kept = true;
+        old_count += usize::from(mark != '+');
+        new_count += usize::from(mark != '-');
+        let on_base = if reverse { mark != '-' } else { mark != '+' };
+        if on_base && base_start.is_none() {
+            base_start = if reverse { line.new } else { line.old };
+        }
+        body.push(mark);
+        body.push_str(&line.text);
+        body.push('\n');
+    }
+    let base_count = if reverse { new_count } else { old_count };
+    let other_count = if reverse { old_count } else { new_count };
+    // An empty range names the line before it.
+    let base_start = base_start.unwrap_or_else(|| {
+        lines[..block.start]
+            .iter()
+            .rev()
+            .find_map(|l| if reverse { l.new } else { l.old })
+            .unwrap_or(0)
+    });
+    let other_start = match (base_count, other_count) {
+        (0, _) => base_start + 1,
+        (_, 0) => base_start.saturating_sub(1),
+        _ => base_start,
+    };
+    let (old_start, new_start) = if reverse {
+        (other_start, base_start)
+    } else {
+        (base_start, other_start)
+    };
+    format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{body}")
+}
+
 /// New-side line number of the first change, for opening an editor there.
 pub fn first_changed_line(lines: &[DiffLine]) -> Option<usize> {
     let index = lines.iter().position(is_change)?;
@@ -193,6 +325,50 @@ mod tests {
         assert!(hunk_patch(&file, &added, 0..3).starts_with(
             "diff --git a/a.txt b/a.txt\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1,2 @@\n"
         ));
+    }
+
+    #[test]
+    fn change_blocks_are_runs_with_a_change() {
+        let rows = lines(".-\\+..+.\\");
+        assert_eq!(change_blocks(&rows), vec![1..4, 6..7]);
+        assert_eq!(change_block_at(&rows, 2), Some(1..4));
+        assert_eq!(change_block_at(&rows, 4), None);
+        assert_eq!(change_block_at(&rows, 8), None);
+    }
+
+    #[test]
+    fn block_hunk_turns_other_changes_into_the_base_side() {
+        let rows = lines("..-+..+..");
+        assert_eq!(
+            block_hunk(&rows, 2..4, false, 1),
+            "@@ -2,3 +2,3 @@\n l1\n-l2\n+l3\n l4\n"
+        );
+        // The later addition is not on the old side, so it is left out and
+        // one more context line is taken instead.
+        assert_eq!(
+            block_hunk(&rows, 2..4, false, 3),
+            "@@ -1,6 +1,6 @@\n l0\n l1\n-l2\n+l3\n l4\n l5\n l7\n"
+        );
+        // Reverse patches are based on the new side: the other removal is
+        // gone there and the other addition is context.
+        assert_eq!(
+            block_hunk(&rows, 6..7, true, 2),
+            "@@ -4,4 +4,5 @@\n l4\n l5\n+l6\n l7\n l8\n"
+        );
+        assert_eq!(
+            block_hunk(&rows, 2..4, true, 3),
+            "@@ -1,6 +1,6 @@\n l0\n l1\n-l2\n+l3\n l4\n l5\n l6\n"
+        );
+        let added = lines("++.");
+        assert_eq!(
+            block_hunk(&added, 0..2, false, 3),
+            "@@ -1,1 +1,3 @@\n+l0\n+l1\n l2\n"
+        );
+        let eof = lines(".-\\+\\");
+        assert_eq!(
+            block_hunk(&eof, 1..5, false, 3),
+            "@@ -1,2 +1,2 @@\n l0\n-l1\n\\ No newline at end of file\n+l3\n\\ No newline at end of file\n"
+        );
     }
 
     #[test]

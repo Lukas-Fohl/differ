@@ -4,6 +4,7 @@ use super::{FileKey, Viewer, adjust_code_zoom, file_id, file_key, set_code_zoom}
 use bevy_egui::egui::{self, Key, Modifiers};
 use differ::{
     git::{Comparison, FileDiff, LineKind},
+    patch,
     view::DisplayRow,
 };
 use std::{cmp::Ordering, path::Path};
@@ -17,6 +18,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Tab", "Jump to the other section (Staged ↔ Unstaged)"),
     ("Space  or  s", "Stage / unstage the selected file"),
     ("p / n  or  Alt+↑ / Alt+↓", "Previous / next change"),
+    ("h", "Stage / unstage the current change block"),
     ("Ctrl+Shift+C", "Copy the selected file's path"),
     ("Ctrl+=  /  Ctrl+−", "Zoom code in / out"),
     ("Ctrl+0", "Reset code zoom"),
@@ -131,6 +133,80 @@ pub fn change_block_starts(rows: &[DisplayRow], diff: &FileDiff) -> Vec<usize> {
     starts
 }
 
+/// Whether a display row shows an added or removed line; `None` for rows
+/// holding only "No newline" notes, which belong to the block around them.
+fn row_changed(row: &DisplayRow, diff: &FileDiff) -> Option<bool> {
+    let mut kinds = [row.left, row.right]
+        .into_iter()
+        .flatten()
+        .filter_map(|i| diff.rows.get(i).map(|line| line.kind))
+        .peekable();
+    if row.gap.is_none() && kinds.peek().is_some() {
+        let mut note_only = true;
+        for kind in kinds {
+            match kind {
+                LineKind::Added | LineKind::Removed => return Some(true),
+                LineKind::Note => {}
+                LineKind::Context => note_only = false,
+            }
+        }
+        if note_only {
+            return None;
+        }
+    }
+    Some(false)
+}
+
+/// Start row of the change block (see [`change_block_starts`]) containing
+/// display row `row`, if it is in one.
+pub fn block_start_of(rows: &[DisplayRow], diff: &FileDiff, row: usize) -> Option<usize> {
+    if row_changed(rows.get(row)?, diff) == Some(false) {
+        return None;
+    }
+    let mut start = None;
+    for index in (0..=row).rev() {
+        match row_changed(&rows[index], diff) {
+            Some(true) => start = Some(index),
+            Some(false) => break,
+            None => {}
+        }
+    }
+    start
+}
+
+/// Diff lines of the change block starting at display row `start`.
+pub fn block_lines(
+    rows: &[DisplayRow],
+    diff: &FileDiff,
+    start: usize,
+) -> Option<std::ops::Range<usize>> {
+    let row = rows.get(start)?;
+    let line = [row.left, row.right].into_iter().flatten().find(|&i| {
+        diff.rows
+            .get(i)
+            .is_some_and(|line| matches!(line.kind, LineKind::Added | LineKind::Removed))
+    })?;
+    patch::change_block_at(&diff.rows, line)
+}
+
+/// The change block `h` acts on, by start row: the block last jumped to
+/// while it is between rows `top` and `bottom` (inclusive), else the block
+/// cut off at the top, else the first one starting in view.
+pub fn current_block(
+    rows: &[DisplayRow],
+    diff: &FileDiff,
+    cursor: Option<usize>,
+    top: usize,
+    bottom: usize,
+) -> Option<usize> {
+    let bottom = bottom.min(rows.len().checked_sub(1)?);
+    let is_start = |row: usize| block_start_of(rows, diff, row) == Some(row);
+    cursor
+        .filter(|&row| (top..=bottom).contains(&row) && is_start(row))
+        .or_else(|| block_start_of(rows, diff, top))
+        .or_else(|| (top..=bottom).find(|&row| is_start(row)))
+}
+
 /// The change block to jump to and the scroll offset that shows it.
 ///
 /// `cursor` is the block last jumped to; it is used as the reference while it
@@ -237,7 +313,8 @@ pub fn handle_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
         return;
     }
     let none = Modifiers::NONE;
-    let (help, close, up, down, prev_change, next_change, stage, tab) = ctx.input_mut(|i| {
+    let working_tree = viewer.comparison.as_ref().is_some_and(|c| c.working_tree);
+    let (help, close, up, down, prev_change, next_change, stage, tab, hunk) = ctx.input_mut(|i| {
         let help = i.consume_key(none, Key::F1)
             || i.consume_key(none, Key::Questionmark)
             || i.consume_key(Modifiers::SHIFT, Key::Slash);
@@ -249,10 +326,24 @@ pub fn handle_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
         let up = i.consume_key(none, Key::ArrowUp) || i.consume_key(none, Key::K);
         let down = i.consume_key(none, Key::ArrowDown) || i.consume_key(none, Key::J);
         let stage = i.consume_key(none, Key::Space) || i.consume_key(none, Key::S);
-        let tab = viewer.comparison.as_ref().is_some_and(|c| c.working_tree)
-            && i.consume_key(none, Key::Tab);
-        (help, close, up, down, prev_change, next_change, stage, tab)
+        let tab = working_tree && i.consume_key(none, Key::Tab);
+        let hunk = working_tree && i.consume_key(none, Key::H);
+        (
+            help,
+            close,
+            up,
+            down,
+            prev_change,
+            next_change,
+            stage,
+            tab,
+            hunk,
+        )
     });
+    if hunk {
+        viewer.hunk_key = true;
+        ctx.request_repaint();
+    }
     if help {
         viewer.show_shortcuts = !viewer.show_shortcuts;
     }
@@ -486,6 +577,39 @@ mod tests {
         assert_eq!(split[starts[0]].left, Some(1));
         assert_eq!(split[starts[1]].right, Some(6));
         assert!(change_block_starts(&[], &diff).is_empty());
+    }
+
+    #[test]
+    fn current_block_prefers_the_visible_cursor_then_the_top_of_the_view() {
+        use LineKind::*;
+        let lines: Vec<_> = [
+            Context, Removed, Note, Added, Context, Context, Added, Added, Context, Context,
+        ]
+        .into_iter()
+        .map(line)
+        .collect();
+        let diff = FileDiff {
+            rows: lines.clone(),
+            summary: None,
+        };
+        let rows = view::display_rows(&lines, false, true);
+        assert_eq!(block_start_of(&rows, &diff, 2), Some(1));
+        assert_eq!(block_start_of(&rows, &diff, 7), Some(6));
+        assert_eq!(block_start_of(&rows, &diff, 4), None);
+        assert_eq!(block_lines(&rows, &diff, 1), Some(1..4));
+        assert_eq!(block_lines(&rows, &diff, 6), Some(6..8));
+        assert_eq!(block_lines(&rows, &diff, 4), None);
+        assert_eq!(current_block(&rows, &diff, Some(6), 0, 9), Some(6));
+        // A cursor off screen or not on a block start is ignored.
+        assert_eq!(current_block(&rows, &diff, Some(6), 0, 4), Some(1));
+        assert_eq!(current_block(&rows, &diff, Some(7), 0, 9), Some(1));
+        // A block cut off at the top counts; otherwise the first one in view.
+        assert_eq!(current_block(&rows, &diff, None, 7, 9), Some(6));
+        assert_eq!(current_block(&rows, &diff, None, 4, 9), Some(6));
+        assert_eq!(current_block(&rows, &diff, None, 8, 9), None);
+        let split = view::display_rows(&lines, true, true);
+        let start = current_block(&split, &diff, None, 0, split.len()).unwrap();
+        assert_eq!(block_lines(&split, &diff, start), Some(1..4));
     }
 
     #[test]

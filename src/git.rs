@@ -590,11 +590,190 @@ pub fn toggle_staging_files(repo: &Path, files: &[ChangedFile]) -> Result<(), St
     checked(repo, &args).map(|_| ())
 }
 
+/// Context lines around a change block in a staging patch, as `git diff` uses.
+const HUNK_CONTEXT: usize = 3;
+
+/// Why the change blocks of `file` cannot be staged or unstaged one by one,
+/// if they cannot.
+pub fn hunk_staging_unavailable(file: &ChangedFile) -> Option<&'static str> {
+    if file.status.starts_with('U') {
+        Some("Resolve merge conflicts first")
+    } else if file.status.starts_with('T') {
+        Some("The file type changed; stage the whole file")
+    } else {
+        None
+    }
+}
+
+/// Stage one change block of an unstaged file, or unstage one of a staged
+/// file, leaving the rest of the index and the working tree untouched.
+///
+/// `shown` are the rows the block was chosen from: the file's diff as loaded
+/// without ignoring whitespace (so every line of both sides is present), and
+/// `block` a range of them from [`crate::patch::change_blocks`]. The diff is
+/// read again and must still match `shown`, so a stale view never stages
+/// something other than what was displayed. Unstaged blocks are applied to
+/// the index with `git apply --cached`; staged ones are removed from it with
+/// `git apply --cached --reverse`, so each patch is based on the index side.
+///
+/// New (including untracked) and deleted files have one block spanning the
+/// whole file, so their block is staged like the file itself.
+pub fn stage_change_block(
+    c: &Comparison,
+    index: usize,
+    shown: &[DiffLine],
+    block: std::ops::Range<usize>,
+) -> Result<(), String> {
+    if !c.working_tree {
+        return Err("Only working-tree changes can be staged".into());
+    }
+    let file = c
+        .files
+        .get(index)
+        .ok_or_else(|| format!("file index {index} is out of range"))?;
+    if let Some(reason) = hunk_staging_unavailable(file) {
+        return Err(reason.into());
+    }
+    let stale = || "The file changed since it was shown; try again".to_owned();
+    let lines = shown.get(block.clone()).ok_or_else(stale)?;
+    if !lines
+        .iter()
+        .any(|l| matches!(l.kind, LineKind::Added | LineKind::Removed))
+    {
+        return Err(stale());
+    }
+    if file.untracked || file.status.starts_with('A') || file.status.starts_with('D') {
+        if crate::patch::change_blocks(shown) != [block] {
+            return Err(stale());
+        }
+        return toggle_staging_files(&c.repo, std::slice::from_ref(file));
+    }
+    let mut conflict_args = vec![arg("ls-files"), arg("--unmerged"), arg("-z"), arg("--")];
+    conflict_args.push(literal_pathspec(&file.path));
+    if !checked(&c.repo, &conflict_args)?.is_empty() {
+        return Err("Resolve merge conflicts first".into());
+    }
+    let bytes = checked(
+        &c.repo,
+        &whole_file_diff_args(c, file, LoadOptions::default()),
+    )?;
+    let body = bytes
+        .windows(4)
+        .position(|w| w == b"\n@@ ")
+        .map_or(bytes.len(), |i| i + 1);
+    if std::str::from_utf8(&bytes[body..]).is_err() {
+        return Err("This file is not UTF-8 text; stage the whole file instead".into());
+    }
+    if parse_patch(&String::from_utf8_lossy(&bytes))?.rows != shown {
+        return Err(stale());
+    }
+    // Renames keep their new path in the index, so both sides name it.
+    let mut patch = b"diff --git ".to_vec();
+    patch.extend(quoted_patch_path("a/", &file.path));
+    patch.push(b' ');
+    patch.extend(quoted_patch_path("b/", &file.path));
+    patch.extend(b"\n--- ");
+    patch.extend(quoted_patch_path("a/", &file.path));
+    patch.extend(b"\n+++ ");
+    patch.extend(quoted_patch_path("b/", &file.path));
+    patch.push(b'\n');
+    patch.extend(crate::patch::block_hunk(shown, block, file.staged, HUNK_CONTEXT).into_bytes());
+    let mut args = vec![arg("apply"), arg("--cached"), arg("--whitespace=nowarn")];
+    if file.staged {
+        args.push(arg("--reverse"));
+    }
+    args.push(arg("-"));
+    git_with_input(&c.repo, &args, &patch)
+        .map_err(|error| format!("Could not apply the hunk: {error}"))
+}
+
+/// `prefix` and `path` as a C-style quoted patch file name, which Git
+/// accepts for any path, including ones with spaces, quotes or newlines.
+fn quoted_patch_path(prefix: &str, path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().replace('\\', "/").into_bytes();
+    let mut out = vec![b'"'];
+    for &byte in prefix.as_bytes().iter().chain(&bytes) {
+        match byte {
+            b'"' => out.extend(b"\\\""),
+            b'\\' => out.extend(b"\\\\"),
+            b'\n' => out.extend(b"\\n"),
+            b'\t' => out.extend(b"\\t"),
+            0x20..=0x7e => out.push(byte),
+            _ => out.extend(format!("\\{byte:03o}").into_bytes()),
+        }
+    }
+    out.push(b'"');
+    out
+}
+
+/// Run Git with `input` on standard input; fail with its error output.
+fn git_with_input(repo: &Path, args: &[OsString], input: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_COUNT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    let written = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(input))
+        .transpose();
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if out.status.success() {
+        written.map_err(|e| format!("could not write to git: {e}"))?;
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
 /// Options that change how a single file's diff is computed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LoadOptions {
     /// Pass `--ignore-all-space` (`-w`), so whitespace-only edits are context.
     pub ignore_whitespace: bool,
+}
+
+/// `git diff` arguments for one tracked file with every line as context.
+fn whole_file_diff_args(c: &Comparison, file: &ChangedFile, options: LoadOptions) -> Vec<OsString> {
+    let mut args = vec![arg("diff")];
+    args.extend(diff_flags());
+    args.extend([
+        arg("--find-renames"),
+        arg("--full-index"),
+        arg("--unified=2147483647"),
+    ]);
+    if options.ignore_whitespace {
+        args.push(arg("--ignore-all-space"));
+    }
+    if file.staged {
+        args.push(arg("--cached"));
+    }
+    if !c.working_tree {
+        args.extend([arg(&c.old), arg(&c.new)]);
+    }
+    args.push(arg("--"));
+    if file.old_path != file.path {
+        args.push(literal_pathspec(&file.old_path));
+    }
+    args.push(literal_pathspec(&file.path));
+    args
 }
 
 pub fn load_file(c: &Comparison, index: usize) -> Result<FileDiff, String> {
@@ -642,28 +821,7 @@ pub fn load_file_with(
         };
         return Ok(FileDiff { rows, summary });
     }
-    let mut args = vec![arg("diff")];
-    args.extend(diff_flags());
-    args.extend([
-        arg("--find-renames"),
-        arg("--full-index"),
-        arg("--unified=2147483647"),
-    ]);
-    if options.ignore_whitespace {
-        args.push(arg("--ignore-all-space"));
-    }
-    if file.staged {
-        args.push(arg("--cached"));
-    }
-    if !c.working_tree {
-        args.extend([arg(&c.old), arg(&c.new)]);
-    }
-    args.push(arg("--"));
-    if file.old_path != file.path {
-        args.push(literal_pathspec(&file.old_path));
-    }
-    args.push(literal_pathspec(&file.path));
-    let bytes = checked(&c.repo, &args)?;
+    let bytes = checked(&c.repo, &whole_file_diff_args(c, file, options))?;
     let mut diff = parse_patch(&String::from_utf8_lossy(&bytes))?;
     let mode_only = diff
         .summary
@@ -1255,6 +1413,212 @@ mod tests {
         assert!(r.0.join("dir/nested/new[*]").exists());
         assert!(r.0.join("dir/renamed").exists());
         assert!(!r.0.join("rename-source").exists());
+    }
+
+    /// Index content of `path`, byte for byte.
+    fn index_text(r: &Repo, path: &str) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&r.0)
+            .args(["show", &format!(":{path}")])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Stage (or unstage, for the staged entry) the `nth` change block.
+    fn stage_block(r: &Repo, path: &str, staged: bool, nth: usize) -> Result<(), String> {
+        let c = compare(&r.0, Target::Worktree).unwrap();
+        let index = c
+            .files
+            .iter()
+            .position(|f| f.path == Path::new(path) && f.staged == staged)
+            .unwrap();
+        let rows = load_file(&c, index).unwrap().rows;
+        let block = crate::patch::change_blocks(&rows)[nth].clone();
+        stage_change_block(&c, index, &rows, block)
+    }
+
+    fn numbered(count: usize, edit: &[(usize, &str)]) -> String {
+        (1..=count)
+            .map(|n| {
+                let text = edit
+                    .iter()
+                    .find(|(line, _)| *line == n)
+                    .map_or(n.to_string(), |(_, text)| text.to_string());
+                text + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stage_and_unstage_one_of_two_separated_hunks() {
+        let r = Repo::new();
+        let path = "dir/odd \"name\" ü.txt";
+        fs::create_dir_all(r.0.join("dir")).unwrap();
+        let base = numbered(12, &[]);
+        let working = numbered(12, &[(2, "two"), (10, "ten")]);
+        fs::write(r.0.join(path), &base).unwrap();
+        r.commit("base");
+        fs::write(r.0.join(path), &working).unwrap();
+        stage_block(&r, path, false, 0).unwrap();
+        assert_eq!(index_text(&r, path), numbered(12, &[(2, "two")]));
+        assert_eq!(fs::read_to_string(r.0.join(path)).unwrap(), working);
+        // The remaining unstaged block and the staged one are each alone now.
+        stage_block(&r, path, true, 0).unwrap();
+        assert_eq!(index_text(&r, path), base);
+        stage_block(&r, path, false, 1).unwrap();
+        assert_eq!(index_text(&r, path), numbered(12, &[(10, "ten")]));
+        stage_block(&r, path, false, 0).unwrap();
+        assert_eq!(index_text(&r, path), working);
+        assert!(compare(&r.0, Target::Worktree).unwrap().files[0].staged);
+        assert_eq!(fs::read_to_string(r.0.join(path)).unwrap(), working);
+    }
+
+    #[test]
+    fn hunks_at_the_end_of_a_file_without_trailing_newline() {
+        let r = Repo::new();
+        fs::write(r.0.join("file"), "a\nb\nc\nd\ne").unwrap();
+        r.commit("base");
+        fs::write(r.0.join("file"), "A\nb\nc\nd\nE").unwrap();
+        stage_block(&r, "file", false, 1).unwrap();
+        assert_eq!(index_text(&r, "file"), "a\nb\nc\nd\nE");
+        stage_block(&r, "file", true, 0).unwrap();
+        assert_eq!(index_text(&r, "file"), "a\nb\nc\nd\ne");
+        // Adding the missing newline is a change block of its own.
+        fs::write(r.0.join("file"), "a\nb\nc\nd\ne\n").unwrap();
+        stage_block(&r, "file", false, 0).unwrap();
+        assert_eq!(index_text(&r, "file"), "a\nb\nc\nd\ne\n");
+        stage_block(&r, "file", true, 0).unwrap();
+        assert_eq!(index_text(&r, "file"), "a\nb\nc\nd\ne");
+    }
+
+    #[test]
+    fn hunk_of_additions_at_the_top_of_a_file() {
+        let r = Repo::new();
+        fs::write(r.0.join("file"), numbered(8, &[])).unwrap();
+        r.commit("base");
+        let working = format!("top\nsecond\n{}", numbered(8, &[(8, "eight")]));
+        fs::write(r.0.join("file"), &working).unwrap();
+        stage_block(&r, "file", false, 0).unwrap();
+        assert_eq!(
+            index_text(&r, "file"),
+            format!("top\nsecond\n{}", numbered(8, &[]))
+        );
+        stage_block(&r, "file", true, 0).unwrap();
+        assert_eq!(index_text(&r, "file"), numbered(8, &[]));
+        assert_eq!(fs::read_to_string(r.0.join("file")).unwrap(), working);
+    }
+
+    #[test]
+    fn adjacent_changes_form_one_block_and_stage_together() {
+        let r = Repo::new();
+        fs::write(r.0.join("file"), "a\nb\nc\nd\ne\nf\ng\n").unwrap();
+        r.commit("base");
+        fs::write(r.0.join("file"), "a\nB\nC\nnew\nd\nE\nf\ng\n").unwrap();
+        stage_block(&r, "file", false, 0).unwrap();
+        assert_eq!(index_text(&r, "file"), "a\nB\nC\nnew\nd\ne\nf\ng\n");
+        stage_block(&r, "file", true, 0).unwrap();
+        assert_eq!(index_text(&r, "file"), "a\nb\nc\nd\ne\nf\ng\n");
+        // The block one context line further down stages alone.
+        stage_block(&r, "file", false, 1).unwrap();
+        assert_eq!(index_text(&r, "file"), "a\nb\nc\nd\nE\nf\ng\n");
+    }
+
+    #[test]
+    fn hunks_of_a_partially_staged_file_apply_to_the_index() {
+        let r = Repo::new();
+        fs::write(r.0.join("file"), numbered(12, &[])).unwrap();
+        r.commit("base");
+        fs::write(r.0.join("file"), numbered(12, &[(2, "two")])).unwrap();
+        r.run(&["add", "file"]);
+        let working = numbered(12, &[(2, "two"), (6, "six"), (11, "eleven")]);
+        fs::write(r.0.join("file"), &working).unwrap();
+        // Unstaged shows index → worktree: six and eleven.
+        stage_block(&r, "file", false, 1).unwrap();
+        assert_eq!(
+            index_text(&r, "file"),
+            numbered(12, &[(2, "two"), (11, "eleven")])
+        );
+        // Staged shows HEAD → index: two and eleven.
+        stage_block(&r, "file", true, 0).unwrap();
+        assert_eq!(index_text(&r, "file"), numbered(12, &[(11, "eleven")]));
+        assert_eq!(fs::read_to_string(r.0.join("file")).unwrap(), working);
+    }
+
+    #[test]
+    fn hunks_keep_crlf_line_endings() {
+        let r = Repo::new();
+        fs::write(r.0.join("file"), "a\r\nb\r\nc\r\nd\r\ne\r\n").unwrap();
+        r.commit("base");
+        fs::write(r.0.join("file"), "A\r\nb\r\nc\r\nd\r\nE\r\n").unwrap();
+        stage_block(&r, "file", false, 0).unwrap();
+        assert_eq!(index_text(&r, "file"), "A\r\nb\r\nc\r\nd\r\ne\r\n");
+        stage_block(&r, "file", true, 0).unwrap();
+        assert_eq!(index_text(&r, "file"), "a\r\nb\r\nc\r\nd\r\ne\r\n");
+    }
+
+    #[test]
+    fn unstage_a_hunk_of_a_staged_rename_keeps_the_rename() {
+        let r = Repo::new();
+        fs::write(r.0.join("before"), numbered(12, &[])).unwrap();
+        r.commit("base");
+        r.run(&["mv", "before", "after"]);
+        fs::write(
+            r.0.join("after"),
+            numbered(12, &[(2, "two"), (11, "eleven")]),
+        )
+        .unwrap();
+        r.run(&["add", "after"]);
+        assert!(entry(&r, "after", true).status.starts_with('R'));
+        stage_block(&r, "after", true, 0).unwrap();
+        assert_eq!(r.run(&["ls-files"]), "after");
+        assert_eq!(index_text(&r, "after"), numbered(12, &[(11, "eleven")]));
+    }
+
+    #[test]
+    fn hunks_of_new_and_deleted_files_stage_the_whole_file() {
+        let r = Repo::new();
+        fs::write(r.0.join("gone"), "old\n").unwrap();
+        r.commit("base");
+        fs::remove_file(r.0.join("gone")).unwrap();
+        fs::write(r.0.join("new"), "one\ntwo\n").unwrap();
+        stage_block(&r, "new", false, 0).unwrap();
+        assert_eq!(index_text(&r, "new"), "one\ntwo\n");
+        stage_block(&r, "gone", false, 0).unwrap();
+        assert_eq!(entry(&r, "gone", true).status, "D");
+        stage_block(&r, "new", true, 0).unwrap();
+        assert!(entry(&r, "new", false).untracked);
+        assert_eq!(fs::read_to_string(r.0.join("new")).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn stale_or_whitespace_ignoring_views_are_refused() {
+        let r = Repo::new();
+        fs::write(r.0.join("file"), numbered(8, &[])).unwrap();
+        r.commit("base");
+        fs::write(r.0.join("file"), numbered(8, &[(2, " 2"), (7, "seven")])).unwrap();
+        let c = compare(&r.0, Target::Worktree).unwrap();
+        let ignore = LoadOptions {
+            ignore_whitespace: true,
+        };
+        let rows = load_file_with(&c, 0, ignore).unwrap().rows;
+        let block = crate::patch::change_blocks(&rows)[0].clone();
+        assert!(
+            stage_change_block(&c, 0, &rows, block)
+                .unwrap_err()
+                .contains("changed")
+        );
+        let rows = load_file(&c, 0).unwrap().rows;
+        fs::write(r.0.join("file"), numbered(8, &[(7, "seven")])).unwrap();
+        let block = crate::patch::change_blocks(&rows)[0].clone();
+        assert!(stage_change_block(&c, 0, &rows, block).is_err());
+        assert_eq!(index_text(&r, "file"), numbered(8, &[]));
     }
 
     #[test]
