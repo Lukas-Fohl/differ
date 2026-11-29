@@ -302,6 +302,28 @@ pub fn wrapped_offsets(rows: &[DisplayRow], widths: &[usize], chars_per_line: us
     offsets
 }
 
+/// Widest displayed line, in characters, among the lines shown by `rows`
+/// (gap rows excluded). `widths` are [`display_width`]s per diff line.
+pub fn max_row_width(rows: &[DisplayRow], widths: &[usize]) -> usize {
+    rows.iter()
+        .flat_map(|row| [row.left, row.right])
+        .flatten()
+        .filter_map(|index| widths.get(index).copied())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Decimal digits needed for the largest old or new line number in `lines`.
+pub fn line_number_digits(lines: &[DiffLine]) -> usize {
+    let largest = lines
+        .iter()
+        .flat_map(|line| [line.old, line.new])
+        .flatten()
+        .max()
+        .unwrap_or(0);
+    largest.max(1).ilog10() as usize + 1
+}
+
 /// Reconstruct one side of a diff, including its final newline when present.
 pub fn file_text(lines: &[DiffLine], new: bool) -> String {
     let mut out = String::new();
@@ -575,6 +597,38 @@ mod tests {
             Some("fn alpha() {")
         );
         assert_eq!(function_context(&lines, &functions, 5), Some("_beta:"));
+    }
+
+    #[test]
+    fn row_width_and_digits_follow_the_shown_lines() {
+        let rows = [
+            DisplayRow {
+                left: Some(0),
+                right: Some(2),
+                gap: None,
+            },
+            DisplayRow {
+                left: None,
+                right: None,
+                gap: Some(500),
+            },
+        ];
+        assert_eq!(max_row_width(&rows, &[3, 900, 7]), 7);
+        assert_eq!(max_row_width(&rows[1..], &[3, 900, 7]), 0);
+        assert_eq!(max_row_width(&[], &[]), 0);
+
+        let numbered = |old: Option<usize>, new: Option<usize>| DiffLine {
+            old,
+            new,
+            ..line(LineKind::Context, "")
+        };
+        assert_eq!(line_number_digits(&[]), 1);
+        assert_eq!(line_number_digits(&[numbered(Some(9), Some(9))]), 1);
+        assert_eq!(line_number_digits(&[numbered(Some(10), None)]), 2);
+        assert_eq!(
+            line_number_digits(&[numbered(Some(99), None), numbered(None, Some(1000))]),
+            4
+        );
     }
 
     #[test]
