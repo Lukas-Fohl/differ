@@ -3,6 +3,8 @@ mod keys;
 mod settings;
 mod sidebar;
 mod toast;
+#[cfg(test)]
+mod ui_tests;
 
 use bevy::prelude::*;
 use bevy::winit::WinitSettings;
@@ -2351,6 +2353,15 @@ fn draw(
         install_fonts(ctx);
         *fonts_ready = true;
     }
+    draw_ui(ctx, &mut viewer);
+    store.save_changes(&viewer.settings);
+    Ok(())
+}
+
+/// Lay out the whole window for one frame: toolbar, sidebar, diff pane,
+/// toasts and the shortcuts window. Needs only an egui context, so tests can
+/// render it headlessly; fonts and settings persistence are up to the caller.
+fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
     viewer.poll();
     let focused = ctx.input(|input| input.raw.focused);
     viewer.schedule_refresh(focused, Instant::now());
@@ -2368,7 +2379,7 @@ fn draw(
             }
         }
     }
-    keys::handle_shortcuts(ctx, &mut viewer);
+    keys::handle_shortcuts(ctx, viewer);
     let light = viewer.is_light(ctx);
     ctx.set_visuals(viewer_visuals(light));
     ctx.style_mut(|style| style.spacing.scroll = scrollbar_style(false));
@@ -2401,8 +2412,8 @@ fn draw(
                 bottom: 4,
             },
         ))
-        .show(ctx, |ui| toolbar(ui, &mut viewer));
-    handle_dropped_folder(ctx, &mut viewer);
+        .show(ctx, |ui| toolbar(ui, viewer));
+    handle_dropped_folder(ctx, viewer);
     let left_gutter = if viewer.comparison.is_some() { 0 } else { 8 };
     if let Some(c) = viewer.comparison.clone() {
         let max_sidebar_width = (ctx.content_rect().width() - 220.0 - SIDEBAR_DIVIDER_WIDTH)
@@ -2428,7 +2439,7 @@ fn draw(
             .show(ctx, |ui| {
                 frame.show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    sidebar::panel(ui, &mut viewer, &c);
+                    sidebar::panel(ui, viewer, &c);
                 });
             });
         let divider = sidebar_divider(ctx);
@@ -2477,12 +2488,12 @@ fn draw(
                 ui.heading("Select a file");
                 return;
             }
-            empty_state(ui, &mut viewer, &c);
+            empty_state(ui, viewer, &c);
             return;
         };
         let file = &c.files[index];
         let result = viewer.cache.get(&index).cloned();
-        diff_header(ui, &mut viewer, &c, index, result.as_ref());
+        diff_header(ui, viewer, &c, index, result.as_ref());
         ui.separator();
         let Some(result) = result else {
             ui.spinner();
@@ -2652,7 +2663,7 @@ fn draw(
             )
         });
         if let Some(offset) = keys::take_change_jump(
-            &mut viewer,
+            viewer,
             scroll_key,
             rows,
             &prepared.diff,
@@ -2828,8 +2839,6 @@ fn draw(
     viewer.change_jump = None;
     viewer.hunk_key = false;
     keys::shortcuts_window(ctx, &mut viewer.show_shortcuts);
-    store.save_changes(&viewer.settings);
-    Ok(())
 }
 
 fn split_horizontal_scroll(

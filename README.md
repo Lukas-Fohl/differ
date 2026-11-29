@@ -69,6 +69,18 @@ cargo check
 cargo test
 ```
 
+`cargo test` also draws the whole window headlessly with [egui_kittest](https://crates.io/crates/egui_kittest) (`src/ui_tests.rs`), from a fixed in-memory comparison; no settings are saved:
+
+- **Layout checks** (no GPU needed): sidebar widgets stay inside the sidebar (no horizontal overflow), no widget or header toggle leaves the window, the View menu button is one line inside the toolbar, and the toolbar is at most two rows at 700 px. Checked at 941×1140, 1900×1100 and 700×700, in side-by-side mode, in the empty state, and with the sidebar dragged to its widest.
+- **Glyph check:** every non-ASCII character in a string or char literal under `src/` (→ ↑ ↓ ● − × …) must have a glyph in the proportional font after `install_fonts`.
+- **Snapshots:** rendered with wgpu (a CPU adapter such as lavapipe is preferred when installed) at 1 pixel per point and compared with the PNGs in `tests/snapshots/`: working tree at the three sizes, side by side + Full file, the No changes state, and the light theme. A mismatch writes `<name>.new.png` and `<name>.diff.png` next to the snapshot (ignored by Git). After an intended visual change, regenerate and commit the images:
+
+```sh
+UPDATE_SNAPSHOTS=1 cargo test snapshots
+```
+
+Snapshot rendering needs a working Vulkan, Metal, DX12 or GL driver; results from different drivers may differ by a few pixels.
+
 The CLI, Git backend, and diff-layout tests use only the Rust standard library and can also run without downloading desktop dependencies:
 
 ```sh

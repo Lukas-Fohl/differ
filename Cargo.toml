@@ -9,3 +9,10 @@ bevy = { version = "=0.17.3", default-features = false, features = ["std", "asyn
 bevy_egui = { version = "=0.38.0", default-features = false, features = ["render", "default_fonts", "manage_clipboard"] }
 rfd = "=0.17.2"
 syntect = { version = "=5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+
+[dev-dependencies]
+egui_kittest = { version = "=0.33.3", features = ["wgpu", "snapshot"] }
+# egui_kittest renders with wgpu 27 (Bevy uses 26). Bevy turns on
+# codespan-reporting's `termcolor` feature, and naga 27 only compiles with that
+# when its own `termcolor` feature is on as well.
+naga = { version = "=27.0.3", features = ["termcolor"] }
