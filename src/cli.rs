@@ -33,8 +33,8 @@ EXAMPLES:
     differ --commit HEAD
     differ --commit abc123
 
-Double-click a working-tree file to stage or unstage it. The viewer does not
-check out branches, commit, or discard working-tree content.";
+Double-click a working-tree file or folder to stage or unstage it. The viewer
+does not check out branches, commit, or discard working-tree content.";
 
 pub struct Options {
     pub repo: Option<PathBuf>,

@@ -22,8 +22,8 @@ const EPS: f32 = 0.5;
 struct Scene {
     viewer: Viewer,
     /// Keeps the request channel open so background requests (auto-refresh)
-    /// are queued and ignored instead of failing.
-    _requests: mpsc::Receiver<Request>,
+    /// are queued instead of failing, and tests can inspect them.
+    requests: mpsc::Receiver<Request>,
 }
 
 fn changed(path: &str, status: &str, staged: bool, added: u32, removed: u32) -> git::ChangedFile {
@@ -154,10 +154,7 @@ fn scene(files: Vec<git::ChangedFile>, selected: Option<usize>) -> Scene {
     }
     viewer.selected = selected;
     viewer.comparison = Some(c);
-    Scene {
-        viewer,
-        _requests: requests,
-    }
+    Scene { viewer, requests }
 }
 
 const LONG_NAME: &str =
@@ -485,6 +482,75 @@ fn literal_scanner_finds_strings_and_chars_but_not_comments() {
         .map(|(_, c)| c)
         .collect();
     assert_eq!(found, "x→y↑");
+}
+
+/// Click `count` times in quick succession at `pos`.
+fn click(harness: &mut Harness<'_, Scene>, pos: egui::Pos2, count: usize) {
+    harness.event(egui::Event::PointerMoved(pos));
+    harness.step();
+    for _ in 0..count {
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        harness.step();
+    }
+}
+
+#[test]
+fn folder_caret_collapses_and_double_click_stages() {
+    let mut harness = harness(working_tree(), SIZES[0]);
+    // The harness advances 0.25 s per event, slower than a real double click.
+    harness
+        .ctx
+        .options_mut(|options| options.input_options.max_double_click_delay = 1.0);
+    let id = egui::Id::new((
+        "sidebar_dir",
+        &std::path::PathBuf::from(REPO),
+        false,
+        std::path::Path::new("old"),
+    ));
+    let open = |harness: &Harness<'_, Scene>| {
+        egui::collapsing_header::CollapsingState::load_with_default_open(&harness.ctx, id, true)
+            .is_open()
+    };
+    let rect = |harness: &Harness<'_, Scene>, id: egui::Id| {
+        harness.ctx.read_response(id).expect("widget shown").rect
+    };
+    let row = rect(&harness, id.with("row")).center();
+    let caret = rect(&harness, id.with("row").with("caret")).center();
+
+    // A double click on the caret toggles twice and never stages.
+    click(&mut harness, caret, 1);
+    assert!(!open(&harness), "the caret collapses the folder");
+    click(&mut harness, caret, 1);
+    assert!(open(&harness), "the caret expands the folder");
+    assert!(!harness.state().viewer.staging_pending);
+
+    // Let the double-click window pass before clicking the row.
+    harness.run_steps(8);
+    click(&mut harness, row, 1);
+    assert!(open(&harness), "a single click on the row does nothing");
+    assert!(!harness.state().viewer.staging_pending);
+
+    harness.run_steps(8);
+    click(&mut harness, row, 2);
+    assert!(open(&harness), "a double click does not collapse");
+    let staged = harness
+        .state()
+        .requests
+        .try_iter()
+        .find_map(|request| match request {
+            Request::ToggleStaging(_, _, files) => Some(files),
+            _ => None,
+        })
+        .expect("a double click stages the folder");
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].path, std::path::Path::new("old/removed.txt"));
 }
 
 #[test]

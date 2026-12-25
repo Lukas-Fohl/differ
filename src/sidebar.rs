@@ -293,6 +293,8 @@ struct StageButton {
 struct Row {
     /// Openness of a folder caret, or `None` for rows without one.
     caret: Option<f32>,
+    /// Whether clicking the caret can expand or collapse the row.
+    caret_enabled: bool,
     reserve_caret: bool,
     text: egui::text::LayoutJob,
     marker: Option<&'static str>,
@@ -304,6 +306,7 @@ struct Row {
 
 struct RowResponse {
     row: egui::Response,
+    caret_clicked: bool,
     button_clicked: bool,
 }
 
@@ -396,7 +399,22 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
     }
     let ink = if spec.dim { weak } else { visuals.text_color() };
     let mut x = rect.left() + pad;
+    let mut caret_clicked = false;
     if let Some(openness) = spec.caret {
+        // The caret is its own button, on top of the row, so clicks on it never
+        // count as (double-)clicks on the row.
+        if spec.caret_enabled {
+            let button_rect =
+                egui::Rect::from_min_max(rect.min, egui::pos2(x + caret_width, rect.bottom()))
+                    .shrink(1.0);
+            let response = ui.interact(button_rect, id.with("caret"), egui::Sense::click());
+            if response.hovered() {
+                painter.rect_filled(button_rect, 4.0, ui.visuals().widgets.active.bg_fill);
+            }
+            caret_clicked = response
+                .on_hover_text(if openness > 0.5 { "Collapse" } else { "Expand" })
+                .clicked();
+        }
         let caret = egui::Rect::from_min_size(
             egui::pos2(x, rect.center().y - caret_width / 2.0),
             egui::vec2(caret_width, caret_width),
@@ -467,6 +485,7 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
     }
     RowResponse {
         row: response,
+        caret_clicked,
         button_clicked,
     }
 }
@@ -608,6 +627,7 @@ fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, na
         cx.right_edge,
         Row {
             caret: None,
+            caret_enabled: false,
             reserve_caret: !cx.flat,
             text: file_label(ui, status, name),
             marker: partial.then_some("◐"),
@@ -680,6 +700,8 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
             cx.right_edge,
             Row {
                 caret: Some(openness),
+                // Matching folders are always expanded while filtering.
+                caret_enabled: !cx.filtering,
                 reserve_caret: true,
                 text: egui::text::LayoutJob::simple_singleline(
                     display_names(&names),
@@ -698,20 +720,21 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
         }
         let header = response.row.on_hover_ui(|ui| {
             ui.label(path.to_string_lossy());
-            ui.weak(match &button {
-                Some(StageButton {
-                    disabled: Some(reason),
-                    ..
-                }) => reason.as_str(),
-                Some(_) if cx.staged => {
-                    "Click to expand or collapse; use the − button to unstage the folder"
-                }
-                Some(_) => "Click to expand or collapse; use the + button to stage the folder",
-                None => "Click to expand or collapse",
-            });
+            if let Some(button) = &button {
+                ui.weak(match &button.disabled {
+                    Some(reason) => reason.as_str(),
+                    None if cx.staged => {
+                        "Double-click, or use the − button, to unstage this folder"
+                    }
+                    None => "Double-click, or use the + button, to stage this folder",
+                });
+            }
         });
-        if header.clicked() && !cx.filtering {
+        if response.caret_clicked {
             state.toggle(ui);
+        }
+        if header.double_clicked() && button.as_ref().is_some_and(|b| b.disabled.is_none()) {
+            out.toggle = Some(indices.clone());
         }
         header.context_menu(|ui| {
             let label = if cx.staged {
@@ -806,6 +829,7 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
         cx.right_edge,
         Row {
             caret: (!empty).then(|| state.openness(ui.ctx())),
+            caret_enabled: true,
             reserve_caret: true,
             text,
             marker: None,
@@ -822,7 +846,7 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
         out.toggle = Some(indices.clone());
     }
     let header = response.row;
-    if header.clicked() {
+    if response.caret_clicked {
         state.toggle(ui);
     }
     header.context_menu(|ui| {
