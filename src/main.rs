@@ -1,3 +1,4 @@
+mod cursor;
 mod highlight;
 mod keys;
 mod loader;
@@ -7,8 +8,10 @@ mod theme;
 mod toast;
 #[cfg(test)]
 mod ui_tests;
+mod vim;
 mod wave;
 
+use cursor::Sideways;
 use differ::{
     actions, cli,
     git::{self, Comparison, FileDiff, LineKind},
@@ -25,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use theme::{install_fonts, status_color};
+use vim::Pane;
 
 struct Prepared {
     diff: FileDiff,
@@ -422,9 +426,28 @@ struct Viewer {
     scroll_offsets: HashMap<(egui::Id, bool, bool), f32>,
     pending_scroll: Option<((egui::Id, bool, bool), f32)>,
     show_shortcuts: bool,
-    change_jump: Option<bool>,
-    change_cursor: Option<((egui::Id, bool, bool), usize)>,
-    /// `h` was pressed: stage or unstage the current change block.
+    /// Focused pane and unfinished keyboard command.
+    vim: vim::Vim,
+    /// Cursor motions to apply to the diff when it is drawn this frame.
+    motions: Vec<cursor::Motion>,
+    sideways: Option<cursor::Sideways>,
+    /// Reveal the fold under the cursor (`zo`).
+    unfold: bool,
+    /// Copy this many lines from the cursor on (`yy`), or none for 0.
+    copy_lines: usize,
+    /// The user selected another file while the last staging was running.
+    moved_on: bool,
+    /// How far to scroll the shortcut list this frame.
+    help_scroll: f32,
+    /// The diff cursor of each file it was moved in.
+    cursors: HashMap<egui::Id, cursor::Cursor>,
+    /// The file and diff a change block was staged from by key: the cursor
+    /// goes on to the next change once the new diff is there.
+    staged_from: Option<(egui::Id, std::sync::Weak<Prepared>)>,
+    /// Horizontal offset and viewport height of the code last shown.
+    code_scroll_x: f32,
+    code_height: f32,
+    /// A key pressed on the current change block: stage, copy or open it.
     hunk_key: Option<HunkAction>,
     advance_to: Option<FileKey>,
     toasts: toast::Toasts,
@@ -660,8 +683,17 @@ impl Viewer {
             scroll_offsets: HashMap::new(),
             pending_scroll: None,
             show_shortcuts: false,
-            change_jump: None,
-            change_cursor: None,
+            vim: vim::Vim::default(),
+            motions: Vec::new(),
+            sideways: None,
+            unfold: false,
+            copy_lines: 0,
+            help_scroll: 0.0,
+            cursors: HashMap::new(),
+            staged_from: None,
+            moved_on: false,
+            code_scroll_x: 0.0,
+            code_height: 0.0,
             hunk_key: None,
             advance_to: None,
             toasts: toast::Toasts::default(),
@@ -777,7 +809,8 @@ impl Viewer {
         self.requested.clear();
         self.scroll_offsets.clear();
         self.pending_scroll = None;
-        self.change_cursor = None;
+        self.cursors.clear();
+        self.staged_from = None;
         self.expansions.clear();
     }
 
@@ -805,9 +838,10 @@ impl Viewer {
         if files.is_empty() || files.iter().any(|file| file.status == "U") {
             return;
         }
+        let order = self.sidebar_order();
         let advance_to = self
             .selected
-            .and_then(|selected| keys::advance_target(comparison, selected, indices));
+            .and_then(|selected| keys::advance_target(comparison, &order, selected, indices));
         if let Some(selected) = self.selected.and_then(|index| comparison.files.get(index)) {
             if let Some(position) = files
                 .iter()
@@ -830,6 +864,7 @@ impl Viewer {
         )) {
             Ok(()) => {
                 self.staging_pending = true;
+                self.moved_on = false;
                 self.advance_to = advance_to;
             }
             Err(_) => self.staging_error = Some("Repository worker is unavailable".into()),
@@ -853,25 +888,26 @@ impl Viewer {
 
     /// Stage (unstaged entry) or unstage (staged entry) the change block
     /// `block` of `prepared`'s diff lines. The view stays on the same entry.
+    /// Returns whether it was sent to the worker.
     fn stage_hunk(
         &mut self,
         index: usize,
         prepared: &Arc<Prepared>,
         block: std::ops::Range<usize>,
-    ) {
+    ) -> bool {
         let Some(comparison) = self.comparison.clone() else {
-            return;
+            return false;
         };
         let Some(file) = comparison
             .files
             .get(index)
             .filter(|_| comparison.working_tree)
         else {
-            return;
+            return false;
         };
         if let Some(reason) = self.hunk_unavailable(file) {
             self.toasts.info(reason);
-            return;
+            return false;
         }
         self.generation += 1;
         self.latest_generation
@@ -887,8 +923,26 @@ impl Viewer {
             prepared.clone(),
             block,
         )) {
-            Ok(()) => self.staging_pending = true,
+            Ok(()) => {
+                self.staging_pending = true;
+                self.moved_on = false;
+                self.advance_to = None;
+                return true;
+            }
             Err(_) => self.staging_error = Some("Repository worker is unavailable".into()),
+        }
+        false
+    }
+
+    /// Select a file for the user. While something is being staged this also
+    /// calls off the move to the next file that would follow.
+    fn user_select(&mut self, index: usize) {
+        if self.selected != Some(index) {
+            self.selected = Some(index);
+            if self.staging_pending {
+                self.moved_on = true;
+                self.advance_to = None;
+            }
         }
     }
 
@@ -933,10 +987,10 @@ impl Viewer {
         prepared: &Arc<Prepared>,
         action: HunkAction,
         block: std::ops::Range<usize>,
-    ) {
+    ) -> bool {
         let lines = &prepared.diff.rows;
         match action {
-            HunkAction::Stage => self.stage_hunk(index, prepared, block),
+            HunkAction::Stage => return self.stage_hunk(index, prepared, block),
             HunkAction::Copy => {
                 // Blocks with touching context share a hunk, as in `git diff`.
                 let hunks = patch::hunks(lines, 3);
@@ -954,6 +1008,28 @@ impl Viewer {
                 self.open_file(c, index, line);
             }
         }
+        false
+    }
+
+    /// The row the cursor of a file is on now, if it has one. When the rows
+    /// have changed since it was last shown, also the height in the view it
+    /// had, to keep it there.
+    fn cursor_row(
+        &mut self,
+        file: egui::Id,
+        staged: bool,
+        prepared: &Arc<Prepared>,
+        view: &cursor::Rows,
+        layout: cursor::Layout,
+    ) -> Option<(usize, Option<f32>)> {
+        let cursor = self.cursors.get_mut(&file)?;
+        let lines = &prepared.diff.rows;
+        let changed = !cursor.diff.ptr_eq(&Arc::downgrade(prepared));
+        if changed {
+            cursor.line = cursor::find_again(lines, cursor, staged);
+        }
+        let height = (changed || cursor.layout != layout).then_some(cursor.height);
+        Some((view.row_of(cursor.line), height))
     }
 
     fn selected_key(&self) -> Option<FileKey> {
@@ -1227,7 +1303,11 @@ impl Viewer {
                 if generation == self.generation {
                     match result {
                         Ok(()) => {
-                            self.follow_file = Some((file.path, !file.staged));
+                            self.follow_file = if self.moved_on {
+                                self.selected_key()
+                            } else {
+                                Some((file.path, !file.staged))
+                            };
                             self.start_refresh(Instant::now());
                         }
                         Err(error) => {
@@ -1242,10 +1322,18 @@ impl Viewer {
                 if generation == self.generation {
                     match result {
                         Ok(()) => {
-                            self.follow_file = Some(file);
+                            self.follow_file = if self.moved_on {
+                                self.selected_key()
+                            } else {
+                                Some(file)
+                            };
                             self.start_refresh(Instant::now());
                         }
-                        Err(error) => self.staging_error = Some(error),
+                        Err(error) => {
+                            self.advance_to = None;
+                            self.staged_from = None;
+                            self.staging_error = Some(error);
+                        }
                     }
                 }
             }
@@ -1334,11 +1422,21 @@ fn style_reserved_scrollbar(ui: &mut egui::Ui) {
 }
 
 /// The raised sheet the diff is shown on.
-fn sheet_frame(ctx: &egui::Context, outer_margin: egui::Margin) -> egui::Frame {
+/// `focused` marks it as the pane the keyboard acts on.
+fn sheet_frame(ctx: &egui::Context, focused: bool, outer_margin: egui::Margin) -> egui::Frame {
     let style = ctx.style();
+    let stroke = if focused {
+        let accent = theme::palette(style.visuals.dark_mode).accent;
+        egui::Stroke::new(
+            style.visuals.window_stroke.width,
+            accent.gamma_multiply(0.75),
+        )
+    } else {
+        style.visuals.window_stroke
+    };
     egui::Frame::new()
         .fill(style.visuals.extreme_bg_color)
-        .stroke(style.visuals.window_stroke)
+        .stroke(stroke)
         .corner_radius(16)
         .shadow(theme::shadow(!style.visuals.dark_mode))
         .inner_margin(egui::Margin::symmetric(14, 10))
@@ -2525,8 +2623,14 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
                 .saturating_duration_since(Instant::now()),
         );
     }
-    let copy_path_shortcut = ctx.input(|input| {
-        input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::C)
+    let copy_path_shortcut = ctx.input_mut(|input| {
+        // The window layer reports Ctrl+Shift+C as a copy command, like Ctrl+C.
+        let held = input.modifiers.ctrl && input.modifiers.shift;
+        let events = input.events.len();
+        input
+            .events
+            .retain(|event| !(held && matches!(event, egui::Event::Copy)));
+        input.events.len() < events || held && input.key_pressed(egui::Key::C)
     });
     if copy_path_shortcut {
         if let (Some(comparison), Some(index)) = (&viewer.comparison, viewer.selected) {
@@ -2536,7 +2640,7 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             }
         }
     }
-    keys::handle_shortcuts(ctx, viewer);
+    vim::handle_shortcuts(ctx, viewer);
     let light = viewer.is_light(ctx);
     theme::apply(ctx, light);
     ctx.style_mut(|style| style.spacing.scroll = scrollbar_style(false));
@@ -2566,6 +2670,10 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
                     ui.set_min_size(ui.available_size());
                     sidebar::panel(ui, viewer, &c);
                 });
+                if ui.input(|i| i.pointer.any_pressed()) && ui.ui_contains_pointer() {
+                    viewer.vim.pane = Pane::Files;
+                    ctx.request_repaint();
+                }
             });
         let divider = sidebar_divider(ctx);
         if divider.dragged() {
@@ -2612,8 +2720,13 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             }))
             .show(ctx, |ui| wave::show(ui, viewer, &c));
     }
+    if viewer.selected.is_none() {
+        viewer.vim.pane = Pane::Files;
+    }
+    let diff_focused = viewer.vim.pane == Pane::Diff;
     let frame = sheet_frame(
         ctx,
+        diff_focused,
         egui::Margin {
             left,
             right: 12,
@@ -2734,6 +2847,26 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             };
             (chars, geometry)
         });
+        let line_height = row_height;
+        let sideways = viewer.sideways.take().filter(|_| !wrap).map(|sideways| {
+            let current = viewer.code_scroll_x;
+            match sideways {
+                Sideways::Columns(columns) => current + columns as f32 * glyph,
+                Sideways::Start => 0.0,
+                Sideways::End => {
+                    // Show the end of the cursor's line.
+                    let line = viewer.cursors.get(&file_id(&c, index));
+                    let chars = line
+                        .and_then(|cursor| prepared.line_widths.get(cursor.line))
+                        .copied()
+                        .unwrap_or(widest);
+                    let cell = if split { column_width } else { viewport_width };
+                    let end = gutter_width(cell, !split, glyph, digits);
+                    end + (chars as f32 + 2.0) * glyph - cell
+                }
+            }
+            .max(0.0)
+        });
         let horizontal_offset = if split {
             let (old_heading, new_heading) = labels::column_labels(&viewer.target, &c, file);
             ui.horizontal(|ui| {
@@ -2752,6 +2885,7 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
                 file_id(&c, index),
                 viewport_width,
                 if wrap { 0.0 } else { content_width - width }.max(0.0),
+                sideways,
             )
         } else {
             0.0
@@ -2796,49 +2930,121 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
                 wrap_offsets.as_deref().map(Vec::as_slice),
             ));
         }
-        let pitch = row_height + row_spacing;
-        let viewport = ui.available_height();
-        let wrapped = wrap_offsets.as_deref().map(Vec::as_slice);
-        let row_at = |y: f32| code_row_at(y, row_height, row_spacing, wrapped);
-        let row_top =
-            |row: usize| code_row_top(row.min(rows.len()), row_height, row_spacing, wrapped);
-        let geometry: Option<keys::RowGeometry> = wrapped.map(|_| {
-            (
-                &row_at as &dyn Fn(f32) -> usize,
-                &row_top as &dyn Fn(usize) -> f32,
-            )
-        });
-        if let Some(offset) = keys::take_change_jump(
-            viewer,
-            scroll_key,
+        // The height the code is seen through is measured when it is drawn;
+        // the one of the last frame is right unless the window changed.
+        let available = ui.available_height();
+        let view = cursor::Rows {
             rows,
-            &prepared.diff,
-            pitch,
-            viewport,
-            geometry,
-        ) {
+            diff: &prepared.diff,
+            wrapped: wrap_offsets.as_deref().map(Vec::as_slice),
+            line_height,
+            spacing: row_spacing,
+            viewport: if (available - viewer.code_height).abs() <= 24.0 {
+                viewer.code_height
+            } else {
+                available
+            },
+        };
+        let layout = cursor::Layout {
+            split,
+            full,
+            rows: rows.len(),
+            chars_per_line,
+            zoom,
+        };
+        let mut offset = restore_offset
+            .or_else(|| viewer.scroll_offsets.get(&scroll_key).copied())
+            .unwrap_or(0.0);
+        let mut moved = false;
+        let mut row = viewer.cursor_row(scroll_key.0, file.staged, &prepared, &view, layout);
+        if let Some((new_row, Some(height))) = row {
+            // The rows changed around the cursor: it stays where it was.
+            offset = view.clamp_offset(view.top(new_row) - height);
+            moved = true;
+        }
+        let mut row = row.take().map(|(row, _)| row);
+        if diff_focused && row.is_none() {
+            row = Some(view.start(offset));
+        }
+        if let Some((from, old)) = &viewer.staged_from
+            && !viewer.staging_pending
+            && !old.ptr_eq(&Arc::downgrade(&prepared))
+        {
+            // On to the change after the one just staged, else the last one left.
+            let next = row.filter(|_| *from == scroll_key.0).and_then(|row| {
+                let starts = keys::change_block_starts(rows, &prepared.diff);
+                let after = starts.iter().find(|&&start| start >= row);
+                after.or(starts.last()).copied()
+            });
+            if let Some(next) = next {
+                row = Some(next);
+                offset = view.reveal(next, offset);
+                moved = true;
+            }
+            viewer.staged_from = None;
+        }
+        for motion in std::mem::take(&mut viewer.motions) {
+            view.apply(motion, &mut row, &mut offset);
+            moved = true;
+        }
+        if moved {
             restore_offset = Some(offset);
         }
-        let cursor = viewer
-            .change_cursor
-            .filter(|(key, _)| *key == scroll_key)
-            .map(|(_, row)| row);
+        let mut unfolded = None;
+        if std::mem::take(&mut viewer.unfold)
+            && let Some(row) = row.filter(|&row| rows[row].gap.is_some())
+        {
+            unfolded = Some(view.hidden(row));
+        }
+        let count = std::mem::take(&mut viewer.copy_lines);
+        if let Some(row) = row.filter(|&row| count > 0 && rows[row].gap.is_none()) {
+            // Up to the next fold at most.
+            let lines: Vec<&str> = rows[row..]
+                .iter()
+                .take(count)
+                .map_while(|row| row.right.or(row.left))
+                .map(|line| prepared.diff.rows[line].text.as_str())
+                .collect();
+            viewer.toasts.info(match lines.len() {
+                1 => "Copied line".to_owned(),
+                count => format!("Copied {count} lines"),
+            });
+            ui.ctx().copy_text(lines.join("\n"));
+        }
         if let Some(action) = viewer.hunk_key.take() {
-            let offset = restore_offset
-                .or_else(|| viewer.scroll_offsets.get(&scroll_key).copied())
-                .unwrap_or(0.0);
-            let (top, bottom) = (row_at(offset), row_at(offset + viewport));
-            match keys::current_block(rows, &prepared.diff, cursor, top, bottom)
-                .and_then(|start| keys::block_lines(rows, &prepared.diff, start))
-            {
-                Some(block) => {
-                    viewer.hunk_action(ui.ctx(), &c, index, &prepared, action, block);
+            let (top, bottom) = view.visible(offset);
+            // With a cursor, only ever the change it is on.
+            let start = match row {
+                Some(row) => keys::block_start_of(rows, &prepared.diff, row),
+                None => keys::current_block(rows, &prepared.diff, top, bottom),
+            };
+            let block = start.and_then(|start| keys::block_lines(rows, &prepared.diff, start));
+            match (block, row) {
+                (_, Some(row)) if action == HunkAction::Open => {
+                    let line = cursor::editor_line(&prepared.diff.rows, view.line_of(row));
+                    viewer.open_file(&c, index, line);
                 }
-                None if action == HunkAction::Open => {
+                (Some(block), _) => {
+                    if viewer.hunk_action(ui.ctx(), &c, index, &prepared, action, block) {
+                        viewer.staged_from = Some((scroll_key.0, Arc::downgrade(&prepared)));
+                        // After the last change, on to the next file, as when
+                        // staging the whole file.
+                        if patch::change_blocks(&prepared.diff.rows).len() == 1 {
+                            let order = viewer.sidebar_order();
+                            viewer.advance_to = keys::advance_target(&c, &order, index, &[index]);
+                            viewer.vim.last_staged =
+                                Some(file_key(file)).filter(|_| viewer.advance_to.is_none());
+                        }
+                    }
+                }
+                (None, _) if action == HunkAction::Open => {
                     let line = patch::first_changed_line(&prepared.diff.rows).unwrap_or(1);
                     viewer.open_file(&c, index, line);
                 }
-                None => viewer.toasts.info("No change block in view"),
+                (None, Some(_)) => viewer
+                    .toasts
+                    .info("The cursor is not on a change (n and p go to one)"),
+                (None, None) => viewer.toasts.info("No change block in view"),
             }
         }
         let hunk_buttons = HunkButtons {
@@ -2848,7 +3054,12 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
                 || file.status.starts_with('A')
                 || file.status.starts_with('D'),
             unavailable: viewer.hunk_unavailable(file),
-            current: cursor,
+            // While the diff is focused the cursor line shows which change is
+            // meant, and buttons would cover the code being read.
+            current: row
+                .filter(|_| !diff_focused)
+                .and_then(|row| keys::block_start_of(rows, &prepared.diff, row)),
+            cursor: row.map(|row| (row, diff_focused)),
             clicked: std::cell::Cell::new(None),
         };
         let scroll = scroll
@@ -2859,7 +3070,11 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             } else {
                 egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
             });
-        let scroll = restore_code_scroll(scroll, restore_offset);
+        let mut scroll = restore_code_scroll(scroll, restore_offset);
+        if let Some(offset) = sideways.filter(|_| !split) {
+            let most = (content_width - viewport_width).max(0.0);
+            scroll = scroll.horizontal_scroll_offset(offset.min(most));
+        }
         let wrap_line = wrap_geometry.map(|(_, geometry)| geometry);
         let show_code = |scroll_ui: &mut egui::Ui, scroll: egui::ScrollArea| match (
             wrap_offsets.as_deref(),
@@ -2944,9 +3159,51 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         } else {
             show_code(ui, scroll)
         };
-        viewer
-            .scroll_offsets
-            .insert(scroll_key, output.state.offset.y);
+        let shown = output.state.offset.y;
+        viewer.scroll_offsets.insert(scroll_key, shown);
+        viewer.code_scroll_x = if split {
+            horizontal_offset
+        } else {
+            output.state.offset.x
+        };
+        viewer.code_height = output.inner_rect.height();
+        let view = cursor::Rows {
+            viewport: output.inner_rect.height(),
+            ..view
+        };
+        // Clicking in the code moves the cursor there.
+        let pressed = ui
+            .input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()))
+            .flatten()
+            .filter(|&pointer| {
+                output.inner_rect.contains(pointer)
+                    && ui.ctx().layer_id_at(pointer) == Some(ui.layer_id())
+            });
+        if let Some(pointer) = pressed {
+            viewer.vim.pane = Pane::Diff;
+            row = Some(view.at(pointer.y - output.inner_rect.top() + shown));
+            ui.ctx().request_repaint();
+        }
+        if let Some(row) = row {
+            // Scrolling with the mouse takes the cursor along.
+            let scrolled = (shown - offset).abs() > 0.5 && pressed.is_none();
+            let kept = view.keep_in_view(row, shown, scrolled);
+            if kept != row {
+                ui.ctx().request_repaint();
+            }
+            let line = view.line_of(kept);
+            viewer.cursors.insert(
+                scroll_key.0,
+                cursor::Cursor {
+                    line,
+                    number: cursor::side_number(&prepared.diff.rows, line, file.staged),
+                    text: cursor::text_hash(&prepared.diff.rows, line),
+                    diff: Arc::downgrade(&prepared),
+                    layout,
+                    height: view.top(kept) - shown,
+                },
+            );
+        }
         viewer.code_anchor = Some(CodeAnchor {
             key: scroll_key,
             wrap,
@@ -2959,7 +3216,7 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
                 wrap_offsets.as_deref().map(Vec::as_slice),
             ),
         });
-        if let Some(lines) = output.inner {
+        if let Some(lines) = output.inner.or(unfolded) {
             viewer.reveal_lines(scroll_key.0, &prepared, lines);
             ui.ctx().request_repaint();
         }
@@ -2988,14 +3245,22 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         }
     }
     viewer.pending_scroll = None;
-    viewer.change_jump = None;
+    viewer.motions.clear();
+    viewer.sideways = None;
+    viewer.unfold = false;
+    viewer.copy_lines = 0;
     // Files without a visible diff (binary, still loading) can still be opened.
     if viewer.hunk_key.take() == Some(HunkAction::Open)
         && let (Some(c), Some(index)) = (viewer.comparison.clone(), viewer.selected)
     {
         viewer.open_file(&c, index, 1);
     }
-    keys::shortcuts_window(ctx, &mut viewer.show_shortcuts);
+    let files = egui::containers::panel::PanelState::load(ctx, egui::Id::new("files"));
+    let left = files.map_or(0.0, |panel| panel.rect.right());
+    viewer.vim.typing = vim::typing(ctx);
+    vim::pending_keys(ctx, viewer, left + SIDEBAR_DIVIDER_WIDTH + 14.0);
+    let scroll = std::mem::take(&mut viewer.help_scroll);
+    vim::shortcuts_window(ctx, &mut viewer.show_shortcuts, scroll);
 }
 
 fn split_horizontal_scroll(
@@ -3003,6 +3268,7 @@ fn split_horizontal_scroll(
     file: egui::Id,
     viewport_width: f32,
     max_offset: f32,
+    target: Option<f32>,
 ) -> f32 {
     if max_offset == 0.0 {
         return 0.0;
@@ -3013,6 +3279,9 @@ fn split_horizontal_scroll(
         .id_salt(salt)
         .max_width(viewport_width)
         .auto_shrink([false, true]);
+    if let Some(offset) = target {
+        scroll = scroll.horizontal_scroll_offset(offset.min(max_offset));
+    }
 
     // Both code columns are fixed in place. Route horizontal gestures over the
     // diff to their shared scrollbar and leave vertical input for the rows.
@@ -3097,10 +3366,9 @@ fn render_code_rows(
     let mut drawn = Vec::new();
     for row_index in range {
         let top_left = ui.cursor().min;
-        drawn.push((
-            row_index,
-            egui::Rect::from_min_size(top_left, egui::vec2(row_width, row_height)),
-        ));
+        let rect = egui::Rect::from_min_size(top_left, egui::vec2(row_width, row_height));
+        drawn.push((row_index, rect));
+        cursor_row(ui, hunks, row_index, rect);
         reveal = render_code_row(
             ui,
             row_index,
@@ -3117,6 +3385,29 @@ fn render_code_rows(
     }
     hunk_buttons(ui, hunks, rows, &prepared.diff, &drawn, row_height, zoom);
     reveal
+}
+
+/// Highlight the row if the cursor is on it: strongly while the keyboard acts
+/// on the diff, faintly otherwise.
+fn cursor_row(ui: &egui::Ui, hunks: &HunkButtons, row: usize, rect: egui::Rect) {
+    let Some((_, focused)) = hunks.cursor.filter(|(cursor, _)| *cursor == row) else {
+        return;
+    };
+    let accent = theme::palette(ui.visuals().dark_mode).accent;
+    let rect = rect
+        .expand2(egui::vec2(0.0, ui.spacing().item_spacing.y / 2.0))
+        .intersect(ui.clip_rect().expand2(egui::vec2(0.0, rect.height())));
+    let strength = if focused { 0.16 } else { 0.06 };
+    ui.painter()
+        .rect_filled(rect, 0.0, accent.gamma_multiply(strength));
+    if focused {
+        ui.painter().rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, accent.gamma_multiply(0.45)),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 /// Render soft-wrapped rows whose heights follow `offsets` (see
@@ -3155,6 +3446,7 @@ fn render_wrapped_rows(
             egui::vec2(row_width, height),
         );
         drawn.push((row_index, rect));
+        cursor_row(ui, hunks, row_index, rect);
         reveal = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 render_code_row(
@@ -3196,8 +3488,10 @@ struct HunkButtons {
     whole_file: bool,
     /// Why staging is disabled, if it is.
     unavailable: Option<&'static str>,
-    /// Start row of the keyboard-current change block.
+    /// Start row of the change block the cursor is in.
     current: Option<usize>,
+    /// Row of the cursor, and whether the keyboard acts on the diff.
+    cursor: Option<(usize, bool)>,
     /// The button clicked this frame, with the start row of its block.
     clicked: std::cell::Cell<Option<(HunkAction, usize)>>,
 }
@@ -3251,10 +3545,10 @@ fn hunk_buttons(
                 "Stage hunk"
             },
             match (hunks.staged, hunks.whole_file) {
-                (false, false) => "Add this change block to the index (h)",
-                (true, false) => "Remove this change block from the index (h)",
-                (false, true) => "This block is the whole file: stages the file (h)",
-                (true, true) => "This block is the whole file: unstages the file (h)",
+                (false, false) => "Add this change block to the index (x)",
+                (true, false) => "Remove this change block from the index (x)",
+                (false, true) => "This block is the whole file: stages the file (x)",
+                (true, true) => "This block is the whole file: unstages the file (x)",
             },
         ));
     }
@@ -3867,7 +4161,7 @@ mod zoom_tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        offset = super::split_horizontal_scroll(ui, file, 350.0, 200.0);
+                        offset = super::split_horizontal_scroll(ui, file, 350.0, 200.0, None);
                         if modifiers == egui::Modifiers::NONE {
                             assert_eq!(ui.input(|i| i.smooth_scroll_delta.y), delta.y);
                         }
@@ -4264,6 +4558,8 @@ mod refresh_tests {
         let (_tx, events) = mpsc::channel();
         viewer.events = events;
         viewer.loading = false;
+        viewer.tree = Tree::new(&c, false);
+        viewer.staged_tree = Tree::new(&c, true);
         viewer.comparison = Some(c);
         viewer.selected = Some(0);
         (viewer, rx)
@@ -5075,6 +5371,7 @@ mod presentation_tests {
                 current: keys::change_block_starts(rows, &prepared.diff)
                     .first()
                     .copied(),
+                cursor: Some((0, true)),
                 clicked: std::cell::Cell::new(None),
             };
             let _ = ctx.run(

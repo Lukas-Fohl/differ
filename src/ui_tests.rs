@@ -627,6 +627,587 @@ fn slash_focuses_the_filter_and_escape_clears_it() {
     assert_eq!(harness.state().viewer.file_filter, "");
 }
 
+/// Type `keys` as a keyboard would: a key event and its text in one frame.
+/// `^x` is Ctrl+X; `<name>` is a key without text.
+fn type_keys(harness: &mut Harness<'_, Scene>, keys: &str) {
+    let mut rest = keys;
+    while let Some(c) = rest.chars().next() {
+        let mut modifiers = egui::Modifiers::NONE;
+        let mut text = None;
+        let name;
+        if c == '<' {
+            let end = rest.find('>').unwrap();
+            name = rest[1..end].to_owned();
+            rest = &rest[end + 1..];
+        } else if c == '^' {
+            modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+            name = rest[1..2].to_uppercase();
+            rest = &rest[2..];
+        } else {
+            name = c.to_uppercase().to_string();
+            if c.is_uppercase() || "{}?".contains(c) {
+                modifiers = egui::Modifiers::SHIFT;
+            }
+            text = Some(egui::Event::Text(c.to_string()));
+            rest = &rest[c.len_utf8()..];
+        }
+        // As on a US keyboard, where $ is on the key of 4.
+        let key = egui::Key::from_name(if name == "$" { "4" } else { &name })
+            .unwrap_or_else(|| panic!("no key {name:?}"));
+        for pressed in [true, false] {
+            harness.input_mut().events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            });
+            harness.input_mut().events.extend(text.take());
+        }
+        harness.step();
+    }
+}
+
+fn pane(harness: &Harness<'_, Scene>) -> Pane {
+    harness.state().viewer.vim.pane
+}
+
+/// The diff line the cursor of the selected file is on.
+fn cursor_line(harness: &Harness<'_, Scene>) -> Option<usize> {
+    let viewer = &harness.state().viewer;
+    let c = viewer.comparison.as_ref().unwrap();
+    let file = file_id(c, viewer.selected.unwrap());
+    viewer.cursors.get(&file).map(|cursor| cursor.line)
+}
+
+fn selected_path(harness: &Harness<'_, Scene>) -> String {
+    let viewer = &harness.state().viewer;
+    let file = &viewer.comparison.as_ref().unwrap().files[viewer.selected.unwrap()];
+    format!(
+        "{}{}",
+        if file.staged { "+" } else { "" },
+        file.path.display()
+    )
+}
+
+/// Every request that would change the index.
+fn staging(harness: &Harness<'_, Scene>) -> usize {
+    let requests = harness.state().requests.try_iter();
+    requests
+        .filter(|request| matches!(request, Request::ToggleStaging(..) | Request::StageHunk(..)))
+        .count()
+}
+
+#[test]
+fn ctrl_w_switches_panes_and_swallows_every_other_key() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    assert_eq!(pane(&h), Pane::Files);
+    for (keys, expected) in [
+        ("^wl", Pane::Diff),
+        ("^wh", Pane::Files),
+        // Ctrl may stay held.
+        ("^w^l", Pane::Diff),
+        ("^w^h", Pane::Files),
+        ("^w^w", Pane::Diff),
+        ("^ww", Pane::Files),
+        ("^wp", Pane::Diff),
+        ("^w<ArrowLeft>", Pane::Files),
+        // Nothing beyond either side.
+        ("^wh", Pane::Files),
+    ] {
+        type_keys(&mut h, keys);
+        assert_eq!(pane(&h), expected, "{keys}");
+    }
+    // Keys that do something on their own do nothing after the prefix.
+    let before = selected_path(&h);
+    for keys in ["^ws", "^w<Space>", "^wx", "^wj", "^wc", "^wq", "^w/", "^w{"] {
+        type_keys(&mut h, "^w");
+        assert!(h.query_by_label("Ctrl+W").is_some(), "shown as pending");
+        type_keys(&mut h, &keys[2..]);
+        assert!(h.query_by_label("Ctrl+W").is_none(), "{keys} ends it");
+    }
+    // Escape cancels, and the next key works as usual.
+    type_keys(&mut h, "^w<Escape>");
+    assert!(h.query_by_label("Ctrl+W").is_none());
+    assert_eq!(selected_path(&h), before);
+    assert_eq!(staging(&h), 0);
+    assert_eq!(h.state().viewer.file_filter, "");
+    assert!(h.ctx.memory(|m| m.focused()).is_none());
+    type_keys(&mut h, "s");
+    assert_eq!(staging(&h), 1);
+}
+
+#[test]
+fn a_pending_prefix_times_out() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "3^w");
+    assert!(h.query_by_label("3Ctrl+W").is_some());
+    // Once settled, it waits for one delayed frame instead of always drawing.
+    h.run_steps(4);
+    let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(delay > Duration::from_millis(100), "{delay:?}");
+    // 0.25 s per step.
+    h.run_steps(17);
+    assert!(h.query_by_label("3Ctrl+W").is_none());
+    type_keys(&mut h, "l");
+    assert_eq!(pane(&h), Pane::Diff, "l alone goes into the diff");
+}
+
+#[test]
+fn hjkl_in_the_file_list() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    assert_eq!(selected_path(&h), "src/app/main.rs");
+    type_keys(&mut h, "j");
+    let nested = "src/ui/widgets/deeply/nested/folder/structure/component_view.rs";
+    assert_eq!(selected_path(&h), nested);
+    type_keys(&mut h, "gg");
+    assert_eq!(selected_path(&h), "+docs/guide.md");
+    type_keys(&mut h, "2j");
+    assert_eq!(selected_path(&h), LONG_NAME);
+    type_keys(&mut h, "G");
+    assert_eq!(selected_path(&h), "README.md");
+    type_keys(&mut h, "99k3G");
+    assert_eq!(selected_path(&h), LONG_NAME);
+    // h closes the folder around the file, then the one around that.
+    type_keys(&mut h, "Gkk");
+    assert_eq!(selected_path(&h), "src/app/main.rs");
+    type_keys(&mut h, "h");
+    // The closed folder is one step, and cannot be staged by accident.
+    type_keys(&mut h, "s<Space>");
+    assert_eq!(staging(&h), 0);
+    type_keys(&mut h, "jk");
+    assert_eq!(selected_path(&h), "src/app/main.rs");
+    type_keys(&mut h, "hj");
+    assert_eq!(selected_path(&h), "README.md", "all of src is closed");
+    type_keys(&mut h, "k");
+    assert_eq!(selected_path(&h), "src/app/main.rs");
+    // Nothing further out to close.
+    type_keys(&mut h, "hh");
+    // l opens one level at a time, then goes into the diff.
+    type_keys(&mut h, "l");
+    assert_eq!(pane(&h), Pane::Files);
+    type_keys(&mut h, "l");
+    assert_eq!(pane(&h), Pane::Files);
+    type_keys(&mut h, "l");
+    assert_eq!(pane(&h), Pane::Diff);
+    assert_eq!(selected_path(&h), "src/app/main.rs");
+    assert_eq!(staging(&h), 0);
+}
+
+#[test]
+fn hjkl_and_braces_in_the_diff() {
+    for split in [false, true] {
+        let mut scene = working_tree();
+        scene.viewer.settings.split = split;
+        let mut h = harness(scene, (941.0, 500.0));
+        type_keys(&mut h, "l");
+        // On the first change (line 13), not on the fold above it.
+        assert_eq!(cursor_line(&h), Some(13));
+        type_keys(&mut h, "jk");
+        assert_eq!(cursor_line(&h), Some(13));
+        type_keys(&mut h, "gg");
+        assert_eq!(cursor_line(&h), Some(0), "the first fold");
+        type_keys(&mut h, "}");
+        let fold = cursor_line(&h).unwrap();
+        assert!(fold > 16, "the next fold: {fold}");
+        type_keys(&mut h, "{");
+        assert_eq!(cursor_line(&h), Some(0));
+        type_keys(&mut h, "^j");
+        assert_eq!(cursor_line(&h), Some(fold));
+        type_keys(&mut h, "^k");
+        assert_eq!(cursor_line(&h), Some(0));
+        for (key, line) in [(egui::Key::J, 13), (egui::Key::J, 30), (egui::Key::K, 13)] {
+            h.key_press_modifiers(egui::Modifiers::ALT, key);
+            h.step();
+            assert_eq!(cursor_line(&h), Some(line));
+        }
+        type_keys(&mut h, "gg2}2{");
+        assert_eq!(cursor_line(&h), Some(0));
+        type_keys(&mut h, "n");
+        assert_eq!(cursor_line(&h), Some(13));
+        type_keys(&mut h, "]c");
+        assert_eq!(cursor_line(&h), Some(30));
+        type_keys(&mut h, "[cp");
+        assert_eq!(cursor_line(&h), Some(13));
+        // Line 32 of the new file.
+        type_keys(&mut h, "32G");
+        assert_eq!(cursor_line(&h), Some(33));
+        type_keys(&mut h, "G");
+        assert_eq!(cursor_line(&h), Some(50));
+        let offset = |h: &Harness<'_, Scene>| {
+            let viewer = &h.state().viewer;
+            viewer.scroll_offsets[&current_scroll_key(viewer).unwrap()]
+        };
+        assert!(offset(&h) > 0.0);
+        type_keys(&mut h, "p");
+        assert_eq!(cursor_line(&h), Some(47), "the last change");
+        type_keys(&mut h, "G");
+        type_keys(&mut h, "^u");
+        assert!(cursor_line(&h) < Some(50));
+        type_keys(&mut h, "9^u");
+        assert_eq!((cursor_line(&h), offset(&h)), (Some(0), 0.0));
+        // The selected file never changed, and arrows still change it.
+        assert_eq!(selected_path(&h), "src/app/main.rs");
+        type_keys(&mut h, "<ArrowUp>");
+        assert_ne!(selected_path(&h), "src/app/main.rs");
+        type_keys(&mut h, "J");
+        assert_eq!(selected_path(&h), "src/app/main.rs");
+        assert_eq!(pane(&h), Pane::Diff);
+        assert_eq!(staging(&h), 0);
+    }
+}
+
+/// `{` and `}` typed with AltGr, or arriving as text only, count once.
+#[test]
+fn braces_work_on_other_keyboard_layouts() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "lgg}");
+    let next = cursor_line(&h);
+    type_keys(&mut h, "gg");
+    // German Linux: AltGr+0 is the key } without modifiers.
+    h.input_mut().events.extend([
+        egui::Event::Key {
+            key: egui::Key::CloseCurlyBracket,
+            physical_key: Some(egui::Key::Num0),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::Text("}".into()),
+    ]);
+    h.step();
+    assert_eq!(cursor_line(&h), next);
+    type_keys(&mut h, "gg");
+    h.input_mut().events.push(egui::Event::Text("}".into()));
+    h.step();
+    assert_eq!(cursor_line(&h), next);
+}
+
+#[test]
+fn folds_open_from_the_keyboard_and_the_cursor_stays_in_place() {
+    let mut h = harness(working_tree(), (941.0, 500.0));
+    type_keys(&mut h, "l]c");
+    assert_eq!(cursor_line(&h), Some(30));
+    let height = |h: &Harness<'_, Scene>| {
+        let viewer = &h.state().viewer;
+        let c = viewer.comparison.as_ref().unwrap();
+        viewer.cursors[&file_id(c, viewer.selected.unwrap())].height
+    };
+    // Switching layouts keeps the line, and where it is in the window.
+    let before = height(&h);
+    for keys in ["zR", "zM", "zR"] {
+        type_keys(&mut h, keys);
+        h.run_steps(2);
+        assert_eq!(cursor_line(&h), Some(30), "{keys}");
+        assert!((height(&h) - before).abs() < 1.0, "{keys}");
+    }
+    h.state_mut().viewer.settings.split = true;
+    h.run_steps(2);
+    assert_eq!(cursor_line(&h), Some(30));
+    type_keys(&mut h, "zMgg");
+    let layout = |h: &Harness<'_, Scene>| {
+        let viewer = &h.state().viewer;
+        let c = viewer.comparison.as_ref().unwrap();
+        viewer.cursors[&file_id(c, viewer.selected.unwrap())]
+            .layout
+            .rows
+    };
+    let rows = layout(&h);
+    type_keys(&mut h, "zo");
+    h.run_steps(2);
+    assert_eq!(layout(&h), rows + 9, "ten hidden lines replace the fold");
+    assert_eq!(cursor_line(&h), Some(0));
+}
+
+#[test]
+fn enter_stages_in_the_file_list_only() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "l<Enter>");
+    assert_eq!(staging(&h), 0, "in the diff it unfolds");
+    type_keys(&mut h, "^wh<Enter>");
+    assert_eq!(staging(&h), 1);
+    // The Enter that leaves the filter does not stage.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "/readme<Enter>");
+    assert_eq!(staging(&h), 0);
+    type_keys(&mut h, "<Enter>");
+    assert_eq!(staging(&h), 1);
+    // Nor does it act on a file in a closed folder.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "h<Enter>");
+    assert_eq!(staging(&h), 0);
+}
+
+#[test]
+fn yy_copies_lines() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "lyy");
+    assert!(h.query_by_label("Copied line").is_some());
+    type_keys(&mut h, "3yy");
+    assert!(h.query_by_label("Copied 3 lines").is_some());
+    // A fold has no text, and copying stops at the next one.
+    type_keys(&mut h, "G9yy");
+    assert!(h.query_by_label("Copied 9 lines").is_none());
+}
+
+/// Hunk keys only ever act on the change the cursor is on.
+#[test]
+fn x_stages_the_change_under_the_cursor_and_h_never_does() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "hlhh");
+    assert_eq!(staging(&h), 0, "h no longer stages");
+    let mut h = harness(working_tree(), SIZES[0]);
+    // On the first fold: other changes are in view, but none is meant.
+    type_keys(&mut h, "lgghx");
+    assert_eq!(staging(&h), 0);
+    type_keys(&mut h, "3x");
+    assert_eq!(staging(&h), 0);
+    type_keys(&mut h, "nnjx");
+    let block = h.state().requests.try_iter().find_map(|r| match r {
+        Request::StageHunk(.., block) => Some(block),
+        _ => None,
+    });
+    assert_eq!(block, Some(30..33), "the second change");
+    // Holding the key down does not go on to the next.
+    let mut h = harness(working_tree(), SIZES[0]);
+    let mut presses = 0;
+    for _ in 0..3 {
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false, // egui fills this in
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.state_mut().viewer.staging_pending = false;
+        presses += staging(&h);
+    }
+    assert_eq!(presses, 1);
+}
+
+#[test]
+fn keys_type_into_the_filter_and_enter_and_escape_leave_it() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "l/");
+    type_keys(&mut h, "hjklxgG{}?s");
+    assert_eq!(h.state().viewer.file_filter, "hjklxgG{}?s");
+    assert_eq!(staging(&h), 0);
+    assert!(!h.state().viewer.show_shortcuts);
+    // Ctrl+W deletes a word, as in Vim's insert mode.
+    type_keys(&mut h, "^w^w^w^w");
+    assert_eq!(h.state().viewer.file_filter, "");
+    assert_eq!(pane(&h), Pane::Diff, "still where it was");
+    type_keys(&mut h, "readme<Enter>");
+    assert_eq!(pane(&h), Pane::Files);
+    assert_eq!(selected_path(&h), "README.md", "the first match");
+    // Keys work again; Escape drops the kept filter.
+    type_keys(&mut h, "kj");
+    assert_eq!(h.state().viewer.file_filter, "readme");
+    type_keys(&mut h, "<Escape>");
+    assert_eq!(h.state().viewer.file_filter, "");
+    type_keys(&mut h, "/zzz<Escape>k");
+    assert_eq!(h.state().viewer.file_filter, "");
+    assert_ne!(selected_path(&h), "README.md");
+}
+
+#[test]
+fn staging_under_a_filter_never_moves_on_to_a_hidden_file() {
+    for (keys, next) in [("/main<Enter>jx", None), ("/src<Enter>gg4js", Some("src/"))] {
+        let mut h = harness(working_tree(), SIZES[0]);
+        type_keys(&mut h, keys);
+        let viewer = &h.state().viewer;
+        assert!(viewer.staging_pending, "{keys}");
+        let advance = viewer.advance_to.as_ref();
+        assert!(
+            advance.is_none_or(|(path, _)| next.is_some_and(|next| path.starts_with(next))),
+            "{keys}: {advance:?}"
+        );
+    }
+}
+
+/// Send `keys` in a single frame, as when typing during a slow one.
+fn type_at_once(harness: &mut Harness<'_, Scene>, keys: &[(egui::Key, bool, &str)]) {
+    for &(key, shift, text) in keys {
+        harness.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                shift,
+                ..Default::default()
+            },
+        });
+        if !text.is_empty() {
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::Text(text.into()));
+        }
+    }
+    harness.run_steps(4);
+}
+
+#[test]
+fn keys_of_one_frame_act_in_the_order_typed() {
+    use egui::Key;
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "l");
+    // x acts on the first change, not on where n or J lead.
+    type_at_once(
+        &mut h,
+        &[
+            (Key::X, false, "x"),
+            (Key::N, false, "n"),
+            (Key::J, true, "J"),
+        ],
+    );
+    let staged = h.state().requests.try_iter().find_map(|r| match r {
+        Request::StageHunk(_, _, index, _, block) => Some((index, block)),
+        _ => None,
+    });
+    assert_eq!(staged, Some((2, 13..16)));
+    assert_ne!(h.state().viewer.selected, Some(2), "J still counts");
+}
+
+#[test]
+fn text_typed_before_escape_never_runs_as_commands() {
+    use egui::Key;
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "l/");
+    type_at_once(
+        &mut h,
+        &[
+            (Key::S, false, "s"),
+            (Key::X, false, "x"),
+            (Key::Escape, false, ""),
+            (Key::J, false, "j"),
+        ],
+    );
+    assert_eq!(staging(&h), 0);
+    assert_eq!(h.state().viewer.file_filter, "");
+    assert_eq!(
+        pane(&h),
+        Pane::Diff,
+        "Escape goes back to where / came from"
+    );
+    assert_eq!(cursor_line(&h), Some(14), "j came after Escape");
+    // Typing over a kept filter replaces it.
+    type_keys(&mut h, "/main<Enter>/guide<Enter>");
+    assert_eq!(h.state().viewer.file_filter, "guide");
+}
+
+#[test]
+fn staging_keys_leave_hidden_files_alone() {
+    // In a closed folder.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "hxs");
+    assert_eq!(staging(&h), 0);
+    // Tab stays within the filter, here without another section.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "/guide<Enter><Tab>");
+    assert_eq!(selected_path(&h), "+docs/guide.md");
+}
+
+#[test]
+fn the_last_file_of_a_section_is_not_toggled_back_by_accident() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "/guide<Enter>s");
+    assert_eq!(staging(&h), 1);
+    // As after the refresh: the view followed the file to Unstaged.
+    let viewer = &mut h.state_mut().viewer;
+    viewer.staging_pending = false;
+    let mut c = (**viewer.comparison.as_ref().unwrap()).clone();
+    c.files[1].staged = false;
+    viewer.tree = Tree::new(&c, false);
+    viewer.staged_tree = Tree::new(&c, true);
+    viewer.comparison = Some(Arc::new(c));
+    type_keys(&mut h, "s");
+    assert_eq!(staging(&h), 0, "only a warning");
+    type_keys(&mut h, "s");
+    assert_eq!(staging(&h), 1);
+}
+
+#[test]
+fn moving_on_or_failing_calls_off_the_step_to_the_next_file() {
+    let file = (std::path::PathBuf::from("src/app/main.rs"), false);
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "s");
+    assert!(h.state().viewer.advance_to.is_some());
+    type_keys(&mut h, "jj");
+    let here = h.state().viewer.selected_key();
+    let viewer = &mut h.state_mut().viewer;
+    assert_eq!(viewer.advance_to, None);
+    let changed = viewer.comparison.as_ref().unwrap().files[2].clone();
+    viewer.accept(Event::Staging(viewer.generation, changed, Ok(())));
+    assert_eq!(viewer.follow_file, here, "the refresh stays on this file");
+
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "s");
+    let viewer = &mut h.state_mut().viewer;
+    let failed = Err("index locked".into());
+    viewer.accept(Event::HunkStaging(viewer.generation, file, failed));
+    assert_eq!(viewer.advance_to, None);
+}
+
+/// The window layer turns Ctrl+Shift+C into a copy command.
+#[test]
+fn ctrl_shift_c_copies_the_path() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    h.event_modifiers(
+        egui::Event::Copy,
+        egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+    );
+    h.step();
+    h.run_steps(1);
+    assert!(h.query_by_label("Copied path").is_some());
+}
+
+#[test]
+fn clicking_a_pane_focuses_it() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    let line = h.get_all_by_label_contains("Keep the selection").nth(1);
+    let line = line.expect("a changed line").rect().center();
+    click(&mut h, line, 1);
+    h.step();
+    assert_eq!(pane(&h), Pane::Diff);
+    assert_eq!(cursor_line(&h), Some(32));
+    let sidebar = panel_rect(&h.ctx, "files");
+    click(&mut h, sidebar.center_bottom() - egui::vec2(0.0, 40.0), 1);
+    assert_eq!(pane(&h), Pane::Files);
+    // Scrolling with the wheel takes the cursor along.
+    let mut h = harness(working_tree(), (941.0, 500.0));
+    type_keys(&mut h, "lgg");
+    h.event(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
+    for _ in 0..20 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -100.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    assert!(cursor_line(&h) > Some(10), "{:?}", cursor_line(&h));
+}
+
+#[test]
+fn the_shortcut_list_fits_and_blocks_other_keys() {
+    for size in SIZES {
+        let mut h = harness(working_tree(), size);
+        type_keys(&mut h, "?");
+        h.run_steps(2);
+        let title = h.get_by_label("Keyboard shortcuts").rect();
+        assert!(title.top() >= 0.0, "{size:?}");
+        type_keys(&mut h, "sxj");
+        assert_eq!(staging(&h), 0);
+        assert_eq!(selected_path(&h), "src/app/main.rs");
+        type_keys(&mut h, "<Escape>");
+        h.run_steps(2);
+        assert!(h.query_by_label("Keyboard shortcuts").is_none());
+    }
+}
+
 #[test]
 fn snapshots() {
     let split = || {
@@ -645,10 +1226,24 @@ fn snapshots() {
     let hunk = || {
         let mut scene = working_tree();
         // As if the change block had just been reached with `n`.
-        scene.viewer.change_jump = Some(true);
+        scene.viewer.motions = vec![cursor::Motion::Changes(1)];
         scene
     };
-    let scenes: [Shot; 7] = [
+    // The keyboard is in the diff, on a line below the first change.
+    let diff_focused = || {
+        let mut scene = working_tree();
+        scene.viewer.vim.pane = Pane::Diff;
+        scene.viewer.motions = vec![cursor::Motion::Top(Some(18))];
+        scene
+    };
+    let help = || {
+        let mut scene = working_tree();
+        scene.viewer.show_shortcuts = true;
+        scene
+    };
+    let scenes: [Shot; 9] = [
+        ("diff_focused_941x700", diff_focused, (941.0, 700.0)),
+        ("shortcuts_1280x800", help, (1280.0, 800.0)),
         ("hunk_buttons_941x700", hunk, (941.0, 700.0)),
         ("working_tree_941x1140", working_tree, SIZES[0]),
         ("working_tree_1900x1100", working_tree, SIZES[1]),

@@ -51,14 +51,47 @@ Select a changed file in the collapsible tree. Working-tree files are grouped in
 - **Highlighting:** code is syntax-highlighted by file extension, file name or first line (dark and light palettes follow the theme). Old and new text are highlighted separately so multi-line comments and strings stay correct. In paired removed/added lines, the changed words get a stronger background in both layouts. Files over 1 MB and lines over 2000 bytes are shown without syntax colors; large files are colored shortly after they appear.
 - **Comparison line:** the toolbar always states what is compared, e.g. `HEAD (main @ a1b2c3d) → Working tree`, `main @ a1b2c3d → feature/x @ 9f8e7d6`, or `a1b2c3d^ → a1b2c3d "subject"`. When the full line does not fit, a short form such as `HEAD → Working tree` or `main → feature/x` is shown; hover for the full text. The Branch and revision pickers size to their labels (up to about 30% of the toolbar each) and elide long names with `…`; hover for the full name. Side-by-side column headings name each side (**HEAD** / **Index**, **Index** / **Working tree**, **HEAD** / branch, `<commit>^` / `<commit>`).
 - **Diff header:** the file name and its folder (the folder truncates first), with **Copy**, **Open** and **Stage file / Unstage file** pinned right (Copy and Open move to the second row in a narrow pane). Hover the file name for the full path and, for working-tree changes, which side is shown (`Staged: HEAD → index` or `Unstaged: index → working tree`). Below: status (Added, Deleted, Renamed from …), `+added −removed` counts, and the Inline / Side by side and Changes / Full file toggles, which wrap group by group on narrow windows.
-- **Change blocks:** hover a change block (a run of added/removed lines) for its buttons, at the right of its first visible row: **Open** (**o**) opens your editor at that line, **Copy** (**c**) copies the change as a patch, and in working-tree diffs **Stage hunk** (**h**; **Unstage hunk** in the Staged section) stages it. The block last reached with **n/p** shows its buttons too, and the keys act on it (or, after scrolling, on the first block in view).
+- **Change blocks:** hover a change block (a run of added/removed lines) for its buttons, at the right of its first visible row: **Open** (**o**) opens your editor at that line, **Copy** (**c**) copies the change as a patch, and in working-tree diffs **Stage hunk** (**x**; **Unstage hunk** in the Staged section) stages it. While the file list is focused, the block last reached with **n/p** shows its buttons too. The keys act on the block the cursor is in.
 - **Hunk staging:** Only that block changes in the index (`git apply --cached`, or `--reverse` to unstage); the working tree and the rest of the index are untouched, and the selection and scroll position stay. The patch is rebuilt from a fresh, whitespace-sensitive diff, and is refused if the file changed since it was shown. Works in every layout/context/wrap mode, for files without a final newline, CRLF files and staged renames. Untracked, new and deleted files have a single block, so it stages the whole file. Unavailable (hover for why) while **Ignore whitespace** is on, for conflicted files, type changes, non-UTF-8 text, and while staging is running or auto-refresh is failing; binary files have no blocks.
 - **Change overview:** when the diff is taller than the pane, a strip beside the scrollbar marks added and removed lines and the visible region. Click or drag on it to jump there.
 - **No changes:** a clean working tree or identical revisions show a centered panel with **Compare with a branch or commit…** (opens the revision picker), **Back to working-tree changes** for revision comparisons, and up to five recent projects to open.
 - **View menu:** code zoom (−, +, Reset; also Ctrl+= / Ctrl+− / Ctrl+0), **Ignore whitespace**, **Wrap lines**, and theme. **System** follows the operating system's light/dark setting, or dark if it is unknown.
 - Drag to select visible code text and use the system copy shortcut. The **Copy** menu above the diff copies the path (Ctrl+Shift+C), the file's changes as a patch (`git diff` with three context lines), or the complete old or new version without line numbers or diff markers. **Open** opens the working-tree file with the system default application, or with `DIFFER_EDITOR` when set, e.g. `DIFFER_EDITOR='code -g {file}:{line}'`; `{line}` is the first changed line and the file is appended when `{file}` is absent.
 - **Notifications:** copy confirmations appear briefly in the bottom-right corner. Errors from staging, auto-refresh, copying a patch, or opening an editor stay until dismissed; an auto-refresh error offers **Retry**. Errors opening a comparison still fill the diff pane.
-- **Keyboard:** **↑/↓** or **k/j** select the previous/next file (the first file is selected when a comparison opens); **Tab** jumps to the other section; **Space** or **s** stages/unstages the selected file, then selects the next file in the same section; **n/p** or **Alt+↓/↑** jump to the next/previous change; **h** stages/unstages, **c** copies and **o** opens the current change block; **/** or **Ctrl+F** filters files (**Enter** returns to the list, **Esc** clears); **Ctrl+=** / **Ctrl+−** zoom the code and **Ctrl+0** resets it; **Ctrl+Shift+C** copies the path; **?** or **F1** lists all shortcuts (**Esc** closes). File and change shortcuts are inactive while a text field has focus.
+- **Keyboard:** Vim-style, and listed in the app with **?** or **F1**. The keyboard acts on one of two panes, the file list or the diff; the diff has an accent border and a highlighted cursor line while it is focused. Clicking a pane focuses it too.
+
+  | Keys | Action |
+  | --- | --- |
+  | **Ctrl+W** then **h** / **l** / **w** | Focus the file list / the diff / the other one (Ctrl may stay held; any other key, Esc or 5 seconds cancels) |
+  | **File list** | |
+  | **j** / **k** | Next / previous file |
+  | **gg** / **G** | First / last file |
+  | **h** | Close the folder around the file, then the one around that |
+  | **l** | Open a closed folder, else go to the diff |
+  | **Enter** | Stage / unstage the file, like **Space** |
+  | **Diff** | |
+  | **j** / **k** | Line down / up |
+  | **h** / **l**, **0** / **$** | Scroll sideways, to the start / end of the line |
+  | **gg** / **G** / **42G** | First line / last line / line 42 |
+  | **zz** / **zt** / **zb** | Put the cursor line in the middle / at the top / at the bottom |
+  | **Enter** or **zo** | Show the folded lines under the cursor |
+  | **zR** / **zM** | Full file / changes only |
+  | **yy** / **3yy** | Copy the line / three lines |
+  | **From either pane** | |
+  | **}** / **{** or **Ctrl+J** / **Ctrl+K** | Next / previous blank line or fold |
+  | **n** / **p**, **]c** / **[c**, **Alt+J** / **Alt+K** or **Alt+↓** / **Alt+↑** | Next / previous change |
+  | **Ctrl+D** / **Ctrl+U**, **Page Down** / **Page Up** | Half a page / a page down / up |
+  | **Ctrl+E** / **Ctrl+Y** | Scroll by a line |
+  | **↓** / **↑** or **J** / **K** | Next / previous file |
+  | **Tab** | Other section (Staged, Unstaged) |
+  | **Space** or **s** | Stage / unstage the file, then select the next one in the section |
+  | **x** | Stage / unstage the change under the cursor, then go to the next one. After the last one of all, the first press only warns that the next would undo it |
+  | **c** / **o** | Copy the change as a patch / open the file in your editor there |
+  | **/** or **Ctrl+F** | Filter files: **Enter** returns to the list and keeps the filter, **Esc** clears it |
+  | **Ctrl+=** / **Ctrl+−** / **Ctrl+0** | Zoom the code in / out / reset |
+  | **Ctrl+Shift+C** | Copy the file's path |
+
+  A number before a movement repeats it (**5j**, **3}**). While a text field has focus, keys type as usual, and **Ctrl+W** deletes a word. Until the diff has a cursor, **x**, **c** and **o** act on the first change in view.
 - Without wrapping, horizontal scrolling preserves long lines; the scroll range follows the widest line shown in the current layout, so short diffs have no horizontal scrollbar. The line-number gutter is sized for the file's largest line number. Tabs display as four spaces; copied file text retains tabs.
 
 Added/removed lines use both colors and `+`/`−` markers. Binary files and submodules show metadata. Untracked symlinks are listed without following their targets. Non-UTF-8 text is displayed with replacement characters. Files load in a background worker and are cached during the session; only visible rows are rendered. Extremely large files still require memory for their full diff and presentation indices.

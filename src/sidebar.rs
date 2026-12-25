@@ -1,6 +1,6 @@
 //! Changed-file sidebar: folder tree or flat list, filter, line counts, staging controls.
 
-use crate::{Viewer, status_color, theme};
+use crate::{Viewer, status_color, theme, vim::Pane};
 use differ::{
     git::{Comparison, DiffStat},
     view,
@@ -9,7 +9,7 @@ use eframe::egui;
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::{OsStr, OsString},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Id of the filter field, which keyboard shortcuts focus.
@@ -160,9 +160,153 @@ pub fn displayed_order(
         .collect()
 }
 
+/// Id of the persisted open state of a folder, or with `None` of a section.
+fn open_state_id(c: &Comparison, staged: bool, path: Option<&Path>) -> egui::Id {
+    match path {
+        Some(path) => egui::Id::new(("sidebar_dir", &c.repo, staged, path)),
+        None => egui::Id::new(("staging_section", &c.repo, staged)),
+    }
+}
+
+fn open_state(ctx: &egui::Context, id: egui::Id) -> egui::collapsing_header::CollapsingState {
+    egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, true)
+}
+
+fn set_open(ctx: &egui::Context, id: egui::Id, open: bool) {
+    let mut state = open_state(ctx, id);
+    state.set_open(open);
+    state.store(ctx);
+}
+
+/// The (compacted) folder rows above the file at `path`, outermost first.
+fn folders_above(tree: &Tree, path: &Path) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    let mut prefix = PathBuf::new();
+    let mut tree = tree;
+    let mut parts = path.parent().into_iter().flat_map(Path::components);
+    while let Some(part) = parts.next() {
+        let Some((name, child)) = tree.directories.get_key_value(part.as_os_str()) else {
+            break;
+        };
+        let (names, child) = compact(name, child);
+        for _ in 1..names.len() {
+            parts.next();
+        }
+        prefix.extend(names);
+        folders.push(prefix.clone());
+        tree = child;
+    }
+    folders
+}
+
 impl Viewer {
+    /// The open-state ids of the rows a file is nested in, outermost first:
+    /// its section, then its folders. Only those the sidebar shows as such.
+    fn rows_above(&self, index: usize) -> Vec<egui::Id> {
+        let Some(c) = &self.comparison else {
+            return Vec::new();
+        };
+        let Some(file) = c.files.get(index) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        if c.working_tree {
+            ids.push(open_state_id(c, file.staged, None));
+        }
+        // Matching folders are always open while filtering.
+        if !self.settings.flat_list && self.file_filter.trim().is_empty() {
+            let tree = if file.staged {
+                &self.staged_tree
+            } else {
+                &self.tree
+            };
+            ids.extend(
+                folders_above(tree, &file.path)
+                    .iter()
+                    .map(|path| open_state_id(c, file.staged, Some(path))),
+            );
+        }
+        ids
+    }
+
+    /// The outermost closed row hiding a file, which stands in for it.
+    fn closed_row(&self, ctx: &egui::Context, index: usize) -> Option<egui::Id> {
+        self.rows_above(index)
+            .into_iter()
+            .find(|&id| !open_state(ctx, id).is_open())
+    }
+
+    pub fn in_closed_folder(&self, ctx: &egui::Context, index: usize) -> bool {
+        self.closed_row(ctx, index).is_some()
+    }
+
+    /// The rows the keyboard steps through: every file in view, and for each
+    /// closed folder its first file (or the selected one, if it is in there).
+    pub fn keyboard_order(&self, ctx: &egui::Context) -> Vec<usize> {
+        let mut order: Vec<usize> = Vec::new();
+        let Some(c) = &self.comparison else {
+            return order;
+        };
+        let mut last_closed = None;
+        // Files next to each other mostly share a folder: look it up once.
+        let mut folder = None;
+        for index in self.sidebar_order() {
+            let file = &c.files[index];
+            let here = Some((file.staged, file.path.parent()));
+            let closed = if folder == here {
+                last_closed
+            } else {
+                self.closed_row(ctx, index)
+            };
+            folder = here;
+            if closed.is_some() && closed == last_closed {
+                if self.selected == Some(index) {
+                    order.pop();
+                    order.push(index);
+                }
+            } else {
+                order.push(index);
+            }
+            last_closed = closed;
+        }
+        order
+    }
+
+    /// Where the selection is in `order`, if it is in there.
+    pub fn keyboard_position(&self, order: &[usize]) -> Option<usize> {
+        order.iter().position(|&index| Some(index) == self.selected)
+    }
+
+    /// Close the folder around the selection; if that is closed, the next one out.
+    pub fn close_folder(&self, ctx: &egui::Context) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let sections = usize::from(self.comparison.as_ref().is_some_and(|c| c.working_tree));
+        let rows = self.rows_above(index);
+        let open = rows
+            .iter()
+            .position(|&id| !open_state(ctx, id).is_open())
+            .unwrap_or(rows.len());
+        // Sections stay open: closing one would hide everything in it.
+        if open > sections {
+            set_open(ctx, rows[open - 1], false);
+            crate::keys::reveal_this_frame(ctx);
+        }
+    }
+
+    /// Open the closed folder that stands in for the selection. Returns false
+    /// if there is none.
+    pub fn open_closed_folder(&self, ctx: &egui::Context) -> bool {
+        let closed = self.selected.and_then(|index| self.closed_row(ctx, index));
+        if let Some(id) = closed {
+            set_open(ctx, id, true);
+            crate::keys::reveal_this_frame(ctx);
+        }
+        closed.is_some()
+    }
+
     /// The sidebar's displayed file order, for keyboard navigation.
-    #[allow(dead_code)]
     pub fn sidebar_order(&self) -> Vec<usize> {
         self.comparison.as_ref().map_or_else(Vec::new, |c| {
             displayed_order(
@@ -242,15 +386,22 @@ struct Context<'a> {
     /// Right edge of the visible list, so counts and buttons line up on every row
     /// even after a long name widened the scrollable content.
     right_edge: f32,
+    /// Whether the keyboard acts on the file list.
+    focused: bool,
 }
 
 impl Context<'_> {
+    /// Whether the closed row over `indices` stands in for the selected file.
+    fn holds_selection(&self, out: &Output, open: bool, indices: &[usize]) -> bool {
+        !open && out.selected.is_some_and(|index| indices.contains(&index))
+    }
+
     fn dir_id(&self, path: &Path) -> egui::Id {
-        egui::Id::new(("sidebar_dir", &self.c.repo, self.staged, path))
+        open_state_id(self.c, self.staged, Some(path))
     }
 
     fn section_id(&self) -> egui::Id {
-        egui::Id::new(("staging_section", &self.c.repo, self.staged))
+        open_state_id(self.c, self.staged, None)
     }
 
     /// The staging button for a group: hidden outside the working tree.
@@ -307,6 +458,8 @@ struct Row {
     marker: Option<&'static str>,
     totals: Totals,
     selected: bool,
+    /// Whether the keyboard acts on the file list.
+    focused: bool,
     /// Show the staging button even when the row is not hovered.
     pin_button: bool,
     dim: bool,
@@ -401,13 +554,18 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
     let pointer_inside = ui.rect_contains_pointer(rect);
     let visuals = ui.visuals();
     if spec.selected {
-        painter.rect_filled(rect, 8.0, visuals.selection.bg_fill);
+        // Grey while the keyboard acts on the diff.
+        let (fill, mark) = if spec.focused {
+            (visuals.selection.bg_fill, visuals.selection.stroke.color)
+        } else {
+            (
+                visuals.widgets.hovered.weak_bg_fill,
+                visuals.weak_text_color().gamma_multiply(0.6),
+            )
+        };
+        painter.rect_filled(rect, 8.0, fill);
         let bar = rect.shrink2(egui::vec2(0.0, 5.0));
-        painter.rect_filled(
-            bar.with_max_x(bar.left() + 3.0),
-            1.5,
-            visuals.selection.stroke.color,
-        );
+        painter.rect_filled(bar.with_max_x(bar.left() + 3.0), 1.5, mark);
     } else if pointer_inside && !spec.dim {
         painter.rect_filled(
             rect,
@@ -657,6 +815,7 @@ fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, na
             marker: partial.then_some("◐"),
             totals: totals(cx.c, [index]),
             selected,
+            focused: cx.focused,
             pin_button: false,
             dim: false,
             button: button.clone(),
@@ -725,7 +884,10 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
         } else {
             state.openness(ui.ctx())
         };
-        if skip_row(ui, cx.right_edge) {
+        // An open folder never stands in for the selection.
+        let open = cx.filtering || state.is_open();
+        let selected = !open && cx.holds_selection(out, open, &child.file_indices());
+        if !selected && skip_row(ui, cx.right_edge) {
             if cx.filtering {
                 ui.indent(id, |ui| show_tree(ui, cx, out, child, &path));
             } else {
@@ -754,7 +916,8 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
                 ),
                 marker: None,
                 totals: totals(cx.c, indices.iter().copied()),
-                selected: false,
+                selected,
+                focused: cx.focused,
                 pin_button: false,
                 dim: false,
                 button: button.clone(),
@@ -880,7 +1043,8 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
             text,
             marker: None,
             totals: totals(cx.c, indices.iter().copied()),
-            selected: false,
+            selected: cx.holds_selection(out, state.is_open(), &indices),
+            focused: cx.focused,
             pin_button: true,
             dim: empty,
             button: button.clone(),
@@ -916,7 +1080,9 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
     state.show_body_indented(&header, ui, |ui| show_files(ui, cx, out, tree));
 }
 
-fn filter_field(ui: &mut egui::Ui, query: &mut String) {
+/// Returns whether the field was left with Enter.
+fn filter_field(ui: &mut egui::Ui, query: &mut String) -> bool {
+    let mut entered = false;
     // Right-to-left so the clear button is placed first and the text field
     // takes exactly the remaining width; the row never exceeds the pane.
     ui.horizontal(|ui| {
@@ -936,11 +1102,13 @@ fn filter_field(ui: &mut egui::Ui, query: &mut String) {
                 query.clear();
                 response.request_focus();
             }
+            entered = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 query.clear();
             }
         });
     });
+    entered
 }
 
 /// The contents of the changed-files sidebar pane.
@@ -971,10 +1139,20 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
         },
     );
     ui.add_space(4.0);
-    filter_field(ui, &mut viewer.file_filter);
+    let filter_entered = filter_field(ui, &mut viewer.file_filter);
     ui.add_space(4.0);
     let filtering = !viewer.file_filter.trim().is_empty();
     let visible = filter_visibility(c, &viewer.file_filter);
+    if filter_entered {
+        // Back to the list, on a file that is in it.
+        viewer.vim.pane = Pane::Files;
+        if viewer.selected.is_none_or(|index| !visible[index]) {
+            if let Some(&first) = viewer.sidebar_order().first() {
+                viewer.user_select(first);
+            }
+        }
+        crate::keys::reveal_this_frame(ui.ctx());
+    }
     let partial = partially_staged(c);
     let disabled = if viewer.staging_in_progress() {
         Some("Wait for the staging area to finish updating")
@@ -1000,6 +1178,7 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
                 partial: &partial,
                 disabled,
                 right_edge,
+                focused: viewer.vim.pane == Pane::Files,
             };
             if c.working_tree {
                 show_section(ui, &base(true), &mut out, &viewer.staged_tree);
@@ -1024,10 +1203,10 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
     if let Some(indices) = out.toggle {
         viewer.toggle_staging(&indices);
     }
-    if viewer.selected != out.selected {
+    if let Some(index) = out.selected.filter(|_| viewer.selected != out.selected) {
+        viewer.user_select(index);
         ui.ctx().request_repaint();
     }
-    viewer.selected = out.selected;
 }
 
 #[cfg(test)]

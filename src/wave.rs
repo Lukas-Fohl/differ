@@ -228,7 +228,7 @@ pub fn show(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
             });
         // Dragging scrubs through the files.
         if response.is_pointer_button_down_on() && viewer.selected != Some(pulse.index) {
-            viewer.selected = Some(pulse.index);
+            viewer.user_select(pulse.index);
             keys::reveal_next_frame(ui.ctx());
         }
     }
