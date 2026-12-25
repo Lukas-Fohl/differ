@@ -68,7 +68,7 @@ impl Default for Settings {
             full: false,
             theme: Theme::System,
             code_zoom: 1.0,
-            sidebar_width: 244.0,
+            sidebar_width: 272.0,
             ignore_whitespace: false,
             wrap: false,
             last_repo: None,

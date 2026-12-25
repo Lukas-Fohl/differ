@@ -1,6 +1,6 @@
 //! Keyboard navigation, the shortcuts overlay and their pure helpers.
 
-use super::{FileKey, Viewer, adjust_code_zoom, file_id, file_key, set_code_zoom};
+use super::{FileKey, HunkAction, Viewer, adjust_code_zoom, file_id, file_key, set_code_zoom};
 use bevy_egui::egui::{self, Key, Modifiers};
 use differ::{
     git::{Comparison, FileDiff, LineKind},
@@ -19,6 +19,9 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Space  or  s", "Stage / unstage the selected file"),
     ("p / n  or  Alt+↑ / Alt+↓", "Previous / next change"),
     ("h", "Stage / unstage the current change block"),
+    ("c", "Copy the current change block as a patch"),
+    ("o", "Open the file in your editor at the current change"),
+    ("/  or  Ctrl+F", "Filter files (Enter keeps, Esc clears)"),
     ("Ctrl+Shift+C", "Copy the selected file's path"),
     ("Ctrl+=  /  Ctrl+−", "Zoom code in / out"),
     ("Ctrl+0", "Reset code zoom"),
@@ -269,6 +272,14 @@ pub fn reveal_if_requested(response: &egui::Response, selected: bool) {
     }
 }
 
+/// Reveal the selected sidebar row when the sidebar is next drawn, for
+/// selections made after it was drawn this frame.
+pub fn reveal_next_frame(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr() + 1;
+    ctx.data_mut(|d| d.insert_temp(reveal_id(), pass));
+    ctx.request_repaint();
+}
+
 fn select_by_keyboard(ctx: &egui::Context, viewer: &mut Viewer, index: Option<usize>) {
     if index.is_some() && index != viewer.selected {
         viewer.selected = index;
@@ -313,6 +324,20 @@ pub fn handle_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
         return;
     }
     let none = Modifiers::NONE;
+    let filter = viewer.comparison.is_some()
+        && ctx.input_mut(|i| {
+            let slash = i.consume_key(none, Key::Slash);
+            if slash {
+                // Keep the field from receiving the key that focused it.
+                i.events
+                    .retain(|event| !matches!(event, egui::Event::Text(text) if text == "/"));
+            }
+            slash || i.consume_key(Modifiers::COMMAND, Key::F)
+        });
+    if filter {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(crate::sidebar::FILTER_ID)));
+        return;
+    }
     let working_tree = viewer.comparison.as_ref().is_some_and(|c| c.working_tree);
     let (help, close, up, down, prev_change, next_change, stage, tab, hunk) = ctx.input_mut(|i| {
         let help = i.consume_key(none, Key::F1)
@@ -327,7 +352,15 @@ pub fn handle_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
         let down = i.consume_key(none, Key::ArrowDown) || i.consume_key(none, Key::J);
         let stage = i.consume_key(none, Key::Space) || i.consume_key(none, Key::S);
         let tab = working_tree && i.consume_key(none, Key::Tab);
-        let hunk = working_tree && i.consume_key(none, Key::H);
+        let hunk = if working_tree && i.consume_key(none, Key::H) {
+            Some(HunkAction::Stage)
+        } else if i.consume_key(none, Key::C) {
+            Some(HunkAction::Copy)
+        } else if i.consume_key(none, Key::O) {
+            Some(HunkAction::Open)
+        } else {
+            None
+        };
         (
             help,
             close,
@@ -340,8 +373,8 @@ pub fn handle_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
             hunk,
         )
     });
-    if hunk {
-        viewer.hunk_key = true;
+    if hunk.is_some() {
+        viewer.hunk_key = hunk;
         ctx.request_repaint();
     }
     if help {

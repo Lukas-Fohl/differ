@@ -1,6 +1,6 @@
 //! Changed-file sidebar: folder tree or flat list, filter, line counts, staging controls.
 
-use crate::{Viewer, status_color};
+use crate::{Viewer, status_color, theme};
 use bevy_egui::egui;
 use differ::{
     git::{Comparison, DiffStat},
@@ -11,6 +11,9 @@ use std::{
     ffi::{OsStr, OsString},
     path::Path,
 };
+
+/// Id of the filter field, which keyboard shortcuts focus.
+pub const FILTER_ID: &str = "sidebar_filter";
 
 #[derive(Default)]
 pub struct Tree {
@@ -222,6 +225,8 @@ pub fn totals_text(totals: Totals) -> Vec<(String, Option<bool>)> {
 struct Output {
     selected: Option<usize>,
     toggle: Option<Vec<usize>>,
+    open: Option<usize>,
+    copy_patch: Option<usize>,
     error: Option<String>,
 }
 
@@ -296,10 +301,14 @@ struct Row {
     /// Whether clicking the caret can expand or collapse the row.
     caret_enabled: bool,
     reserve_caret: bool,
+    /// Git status letter, shown as a tinted badge before the text.
+    badge: Option<char>,
     text: egui::text::LayoutJob,
     marker: Option<&'static str>,
     totals: Totals,
     selected: bool,
+    /// Show the staging button even when the row is not hovered.
+    pin_button: bool,
     dim: bool,
     button: Option<StageButton>,
 }
@@ -308,24 +317,6 @@ struct RowResponse {
     row: egui::Response,
     caret_clicked: bool,
     button_clicked: bool,
-}
-
-fn paint_caret(ui: &egui::Ui, rect: egui::Rect, openness: f32, color: egui::Color32) {
-    let rect = egui::Rect::from_center_size(rect.center(), rect.size() * 0.6);
-    let mut points = vec![rect.left_top(), rect.right_top(), rect.center_bottom()];
-    let rotation = egui::emath::Rot2::from_angle(egui::emath::remap(
-        openness,
-        0.0..=1.0,
-        -std::f32::consts::TAU / 4.0..=0.0,
-    ));
-    for p in &mut points {
-        *p = rect.center() + rotation * (*p - rect.center());
-    }
-    ui.painter().add(egui::Shape::convex_polygon(
-        points,
-        color,
-        egui::Stroke::NONE,
-    ));
 }
 
 fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowResponse {
@@ -342,6 +333,7 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
     } else {
         0.0
     };
+    let badge_width = if spec.badge.is_some() { 23.0 } else { 0.0 };
     let weak = ui.visuals().weak_text_color();
     let small = egui::TextStyle::Small.resolve(ui.style());
     let mut stats = egui::text::LayoutJob::default();
@@ -369,7 +361,7 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
     // name keeps a readable minimum width.
     let width = (right_edge - ui.cursor().left()).max(height);
     let min_text = ui.text_style_height(&egui::TextStyle::Button) * 4.0;
-    let fixed = pad * 2.0 + caret_width + gap + button_width;
+    let fixed = pad * 2.0 + caret_width + badge_width + gap + button_width;
     let extras = |stats: &Option<std::sync::Arc<egui::Galley>>,
                   marker: &Option<std::sync::Arc<egui::Galley>>| {
         stats.as_ref().map_or(0.0, |g| g.size().x + gap)
@@ -384,7 +376,7 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
     let right_width = extras(&stats, &marker) + button_width;
     let mut job = spec.text;
     job.wrap = egui::text::TextWrapping::truncate_at_width(
-        (width - pad * 2.0 - caret_width - gap - right_width).max(16.0),
+        (width - pad * 2.0 - caret_width - badge_width - gap - right_width).max(16.0),
     );
     let text = painter.layout_job(job);
     let (_, rect) = ui.allocate_space(egui::vec2(width, height));
@@ -393,9 +385,19 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
     let pointer_inside = ui.rect_contains_pointer(rect);
     let visuals = ui.visuals();
     if spec.selected {
-        painter.rect_filled(rect, 4.0, visuals.selection.bg_fill);
+        painter.rect_filled(rect, 8.0, visuals.selection.bg_fill);
+        let bar = rect.shrink2(egui::vec2(0.0, 5.0));
+        painter.rect_filled(
+            bar.with_max_x(bar.left() + 3.0),
+            1.5,
+            visuals.selection.stroke.color,
+        );
     } else if pointer_inside && !spec.dim {
-        painter.rect_filled(rect, 4.0, visuals.widgets.hovered.weak_bg_fill);
+        painter.rect_filled(
+            rect,
+            8.0,
+            visuals.widgets.hovered.weak_bg_fill.gamma_multiply(0.6),
+        );
     }
     let ink = if spec.dim { weak } else { visuals.text_color() };
     let mut x = rect.left() + pad;
@@ -409,19 +411,32 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
                     .shrink(1.0);
             let response = ui.interact(button_rect, id.with("caret"), egui::Sense::click());
             if response.hovered() {
-                painter.rect_filled(button_rect, 4.0, ui.visuals().widgets.active.bg_fill);
+                painter.rect_filled(button_rect, 7.0, ui.visuals().widgets.active.bg_fill);
             }
             caret_clicked = response
                 .on_hover_text(if openness > 0.5 { "Collapse" } else { "Expand" })
                 .clicked();
         }
-        let caret = egui::Rect::from_min_size(
-            egui::pos2(x, rect.center().y - caret_width / 2.0),
-            egui::vec2(caret_width, caret_width),
-        );
-        paint_caret(ui, caret, openness, if spec.dim { weak } else { ink });
+        let center = egui::pos2(x + caret_width / 2.0 - 2.0, rect.center().y);
+        theme::chevron(&painter, center, openness, weak);
     }
     x += caret_width;
+    if let Some(status) = spec.badge {
+        let badge = egui::Rect::from_center_size(
+            egui::pos2(x + 8.0, rect.center().y),
+            egui::vec2(16.0, 16.0),
+        );
+        let color = status_color(status, dark);
+        painter.rect_filled(badge, 5.0, color.gamma_multiply(0.18));
+        painter.text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            status,
+            small,
+            color,
+        );
+        x += badge_width;
+    }
     painter.galley(
         egui::pos2(x, rect.center().y - text.size().y / 2.0),
         text,
@@ -435,7 +450,7 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
             egui::vec2(button_width - 2.0, height - 2.0),
         );
         right -= button_width;
-        if pointer_inside || spec.selected {
+        if pointer_inside || spec.selected || spec.pin_button {
             let enabled = button.disabled.is_none();
             let sense = if enabled {
                 egui::Sense::click()
@@ -444,7 +459,7 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
             };
             let response = ui.interact(button_rect, id.with("stage"), sense);
             if enabled && response.hovered() {
-                painter.rect_filled(button_rect, 4.0, ui.visuals().widgets.active.bg_fill);
+                painter.rect_filled(button_rect, 7.0, ui.visuals().widgets.active.bg_fill);
             }
             painter.text(
                 button_rect.center(),
@@ -488,22 +503,6 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowRespon
         caret_clicked,
         button_clicked,
     }
-}
-
-fn file_label(ui: &egui::Ui, status: char, name: &str) -> egui::text::LayoutJob {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let mut label = egui::text::LayoutJob::default();
-    label.append(
-        &format!("{status}  "),
-        0.0,
-        egui::TextFormat::simple(font.clone(), status_color(status, ui.visuals().dark_mode)),
-    );
-    label.append(
-        name,
-        0.0,
-        egui::TextFormat::simple(font, ui.visuals().text_color()),
-    );
-    label
 }
 
 fn reveal_label() -> &'static str {
@@ -629,10 +628,16 @@ fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, na
             caret: None,
             caret_enabled: false,
             reserve_caret: !cx.flat,
-            text: file_label(ui, status, name),
+            badge: Some(status),
+            text: egui::text::LayoutJob::simple_singleline(
+                name.to_owned(),
+                egui::TextStyle::Button.resolve(ui.style()),
+                ui.visuals().text_color(),
+            ),
             marker: partial.then_some("◐"),
             totals: totals(cx.c, [index]),
             selected,
+            pin_button: false,
             dim: false,
             button: button.clone(),
         },
@@ -673,6 +678,14 @@ fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, na
             "Stage file"
         };
         stage_menu_item(ui, out, &button, label, &[index]);
+        if ui.button("Open in editor").clicked() {
+            out.open = Some(index);
+            ui.close();
+        }
+        if ui.button("Copy as patch").clicked() {
+            out.copy_patch = Some(index);
+            ui.close();
+        }
         copy_menu(ui, out, &cx.c.repo, &file.path, true);
     });
 }
@@ -703,6 +716,7 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
                 // Matching folders are always expanded while filtering.
                 caret_enabled: !cx.filtering,
                 reserve_caret: true,
+                badge: None,
                 text: egui::text::LayoutJob::simple_singleline(
                     display_names(&names),
                     egui::TextStyle::Button.resolve(ui.style()),
@@ -711,6 +725,7 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
                 marker: None,
                 totals: totals(cx.c, indices.iter().copied()),
                 selected: false,
+                pin_button: false,
                 dim: false,
                 button: button.clone(),
             },
@@ -791,9 +806,9 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
     let indices = tree.visible_indices(cx.visible);
     let title = if cx.staged { "Staged" } else { "Unstaged" };
     let count = if cx.filtering {
-        format!(" · {} of {total}", indices.len())
+        format!("  {} of {total}", indices.len())
     } else {
-        format!(" · {total}")
+        format!("  {total}")
     };
     let font = egui::TextStyle::Button.resolve(ui.style());
     let weak = ui.visuals().weak_text_color();
@@ -803,7 +818,7 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
         title,
         0.0,
         egui::TextFormat::simple(
-            font.clone(),
+            theme::display(ui.ctx(), 18.0),
             if empty {
                 weak
             } else {
@@ -831,10 +846,12 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
             caret: (!empty).then(|| state.openness(ui.ctx())),
             caret_enabled: true,
             reserve_caret: true,
+            badge: None,
             text,
             marker: None,
             totals: totals(cx.c, indices.iter().copied()),
             selected: false,
+            pin_button: true,
             dim: empty,
             button: button.clone(),
         },
@@ -874,18 +891,23 @@ fn filter_field(ui: &mut egui::Ui, query: &mut String) {
     // takes exactly the remaining width; the row never exceeds the pane.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let clear = ui
-                .add_enabled(!query.is_empty(), egui::Button::new("×").small())
-                .on_hover_text("Clear filter");
+            let clear = !query.is_empty()
+                && ui
+                    .small_button("×")
+                    .on_hover_text("Clear filter (Esc)")
+                    .clicked();
             let response = ui.add(
                 egui::TextEdit::singleline(query)
-                    .id(egui::Id::new("sidebar_filter"))
+                    .id(egui::Id::new(FILTER_ID))
                     .hint_text("Filter files…")
                     .desired_width(ui.available_width()),
             );
-            if clear.clicked() {
+            if clear {
                 query.clear();
                 response.request_focus();
+            }
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                query.clear();
             }
         });
     });
@@ -893,27 +915,31 @@ fn filter_field(ui: &mut egui::Ui, query: &mut String) {
 
 /// The contents of the changed-files sidebar pane.
 pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("CHANGES").small().strong().weak());
-        ui.weak(c.files.len().to_string());
-        if viewer.staging_in_progress() {
-            ui.spinner().on_hover_text("Updating staging area…");
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let flat = viewer.settings.flat_list;
-            if ui
-                .selectable_label(flat, egui::RichText::new("List").small())
-                .on_hover_text(if flat {
-                    "Showing full paths in a flat list · click for the folder tree"
-                } else {
-                    "Show full paths in a flat list instead of a folder tree"
-                })
-                .clicked()
-            {
-                viewer.settings.flat_list = !flat;
+    crate::project_menu(ui, viewer);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            theme::segmented(
+                ui,
+                "list",
+                &mut viewer.settings.flat_list,
+                &[(false, "Tree"), (true, "List")],
+            );
+            if viewer.staging_in_progress() {
+                ui.spinner().on_hover_text("Updating staging area…");
             }
-        });
-    });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                // Line up with the project name inside its button.
+                ui.add_space(ui.spacing().button_padding.x);
+                let count = match c.files.len() {
+                    1 => "1 change".to_owned(),
+                    count => format!("{count} changes"),
+                };
+                ui.add(egui::Label::new(egui::RichText::new(count).weak()).truncate());
+            });
+        },
+    );
     ui.add_space(4.0);
     filter_field(ui, &mut viewer.file_filter);
     ui.add_space(4.0);
@@ -958,6 +984,12 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
         });
     if let Some(error) = out.error {
         viewer.toasts.error(error);
+    }
+    if let Some(index) = out.open {
+        viewer.open_file(c, index, 1);
+    }
+    if let Some(index) = out.copy_patch {
+        viewer.copy_patch(ui.ctx(), c, index);
     }
     if let Some(indices) = out.toggle {
         viewer.toggle_staging(&indices);

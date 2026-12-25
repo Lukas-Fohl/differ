@@ -274,7 +274,8 @@ fn window_fits(harness: &Harness<'_, Scene>, label: &str) {
         "Side by side",
         "Changes",
         "Full file",
-        "Actions",
+        "Copy",
+        "Open",
         "Stage file",
         "Unstage file",
     ] {
@@ -308,8 +309,8 @@ fn view_menu_is_one_line(harness: &Harness<'_, Scene>, label: &str) {
 fn toolbar_rows(harness: &Harness<'_, Scene>) -> f32 {
     let style = harness.ctx.style();
     let toolbar = panel_rect(&harness.ctx, "toolbar");
-    // pane_frame: 8 + 8 inner margin, 8 + 4 outer margin.
-    let content = toolbar.height() - 28.0;
+    // Vertical margins of the toolbar panel: 12 + 8.
+    let content = toolbar.height() - 20.0;
     let row = style.spacing.interact_size.y + style.spacing.item_spacing.y;
     (content + style.spacing.item_spacing.y) / row
 }
@@ -554,6 +555,79 @@ fn folder_caret_collapses_and_double_click_stages() {
 }
 
 #[test]
+fn clicking_the_waveform_selects_the_file_under_the_pointer() {
+    let mut harness = harness(working_tree(), SIZES[0]);
+    let wave = panel_rect(&harness.ctx, "wave");
+    // Staged files come first, in sidebar order: docs/guide.md, then main.rs.
+    click(&mut harness, wave.left_center() + egui::vec2(12.0, 0.0), 1);
+    assert_eq!(harness.state().viewer.selected, Some(1));
+    // The last unstaged file is README.md.
+    click(&mut harness, wave.right_center() - egui::vec2(20.0, 0.0), 1);
+    assert_eq!(harness.state().viewer.selected, Some(5));
+    assert!(!harness.state().viewer.staging_pending);
+}
+
+fn key(harness: &mut Harness<'_, Scene>, key: egui::Key, text: Option<&str>) {
+    harness.event(egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    if let Some(text) = text {
+        harness.event(egui::Event::Text(text.into()));
+    }
+    harness.step();
+}
+
+/// Hovering any line of a change block shows its buttons, also on the block's
+/// last line, and they work without the pointer leaving the block.
+#[test]
+fn a_hovered_change_block_can_be_staged() {
+    let mut harness = harness(working_tree(), SIZES[0]);
+    assert!(harness.query_by_label("Stage hunk").is_none());
+    let line = harness
+        .get_all_by_label_contains("Keep the selection")
+        .next();
+    let line = line.expect("a changed line").rect().center();
+    harness.event(egui::Event::PointerMoved(line));
+    harness.run_steps(2);
+    let stage = harness.get_by_label("Stage hunk").rect().center();
+    // Only the buttons are aimed at, wherever they overlap a neighbour row.
+    click(&mut harness, stage, 1);
+    let staged = harness
+        .state()
+        .requests
+        .try_iter()
+        .any(|request| matches!(request, Request::StageHunk(..)));
+    assert!(staged);
+}
+
+#[test]
+fn slash_focuses_the_filter_and_escape_clears_it() {
+    let mut harness = harness(working_tree(), SIZES[0]);
+    // A real key press and its text arrive in the same frame.
+    harness.input_mut().events.extend([
+        egui::Event::Key {
+            key: egui::Key::Slash,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::Text("/".into()),
+    ]);
+    harness.step();
+    assert_eq!(harness.state().viewer.file_filter, "");
+    key(&mut harness, egui::Key::S, Some("s"));
+    assert_eq!(harness.state().viewer.file_filter, "s");
+    assert!(!harness.state().viewer.staging_pending);
+    key(&mut harness, egui::Key::Escape, None);
+    assert_eq!(harness.state().viewer.file_filter, "");
+}
+
+#[test]
 fn snapshots() {
     let split = || {
         let mut scene = working_tree();
@@ -568,7 +642,14 @@ fn snapshots() {
     };
     // Name, scene and window size.
     type Shot = (&'static str, fn() -> Scene, (f32, f32));
-    let scenes: [Shot; 6] = [
+    let hunk = || {
+        let mut scene = working_tree();
+        // As if the change block had just been reached with `n`.
+        scene.viewer.change_jump = Some(true);
+        scene
+    };
+    let scenes: [Shot; 7] = [
+        ("hunk_buttons_941x700", hunk, (941.0, 700.0)),
         ("working_tree_941x1140", working_tree, SIZES[0]),
         ("working_tree_1900x1100", working_tree, SIZES[1]),
         ("working_tree_700x700", working_tree, SIZES[2]),
