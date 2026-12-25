@@ -9,7 +9,7 @@ cargo install --path .
 
 ## Run
 
-Requires Rust (edition 2024; Rust 1.88 or newer), Git, and a working desktop graphics driver. On Linux, install your distribution's development packages for X11, Wayland, xkbcommon and clipboard support. On Debian/Ubuntu these include `pkg-config libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`.
+Requires Rust (edition 2024; Rust 1.88 or newer), Git, a C compiler (for the bundled Oniguruma regex library), and a desktop graphics driver with OpenGL. On Linux, install your distribution's development packages for X11, Wayland, xkbcommon and clipboard support. On Debian/Ubuntu these include `pkg-config libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`.
 
 ```sh
 cargo run -- --repo /path/to/repo
@@ -24,7 +24,7 @@ Starting Differ with no options reopens the last successfully opened project, or
 - **Branch:** checked-out `HEAD` → selected branch tip. Choosing the checked-out branch shows no changes.
 - **Commit:** first parent → selected commit. A root commit compares with an empty tree; a merge commit compares with its first parent.
 
-Revisions and working-tree changes are loaded at startup. While the app is focused, changes refresh automatically about once a second and immediately when focus returns. The selected file and scroll position are preserved. Click the project name at the top of the sidebar to reload immediately, browse for a folder, or enter another repository path and choose **Open**. Hover a file or folder and use its **+** / **−** button to stage or unstage it; double-clicking it also works. The app never checks out branches, commits, or discards working-tree content.
+Revisions and working-tree changes are loaded at startup. While the app is focused, changes refresh automatically about once a second and immediately when focus returns. The window is only redrawn when something changes, and the files next to the selected one are loaded ahead. The selected file and scroll position are preserved. Click the project name at the top of the sidebar to reload immediately, browse for a folder, or enter another repository path and choose **Open**. Hover a file or folder and use its **+** / **−** button to stage or unstage it; double-clicking it also works. The app never checks out branches, commits, or discards working-tree content.
 
 ## Interface
 

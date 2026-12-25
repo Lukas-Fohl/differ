@@ -1,7 +1,7 @@
 //! Syntax highlighting of both sides of a diff with syntect.
 
-use bevy_egui::egui::Color32;
 use differ::git::{DiffLine, LineKind};
+use eframe::egui::Color32;
 use std::{ops::Range, path::Path, sync::OnceLock};
 use syntect::{
     highlighting::{HighlightState, Highlighter, RangedHighlightIterator, Theme, ThemeSet},
@@ -12,6 +12,8 @@ use syntect::{
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// Longer lines are shown without syntax colors (and are not parsed).
 pub const MAX_LINE_BYTES: usize = 2000;
+/// Lines per part published by [`highlight_parts`].
+pub const PART_LINES: usize = 256;
 
 /// A run of text ending at byte `end` of the line, with its colors for the
 /// dark and light themes.
@@ -22,7 +24,7 @@ pub struct Span {
     pub light: Color32,
 }
 
-/// Per diff line spans. Missing or empty entries are rendered plain.
+/// Spans of consecutive diff lines. Empty entries are rendered plain.
 pub type LineSpans = Vec<Vec<Span>>;
 
 struct Assets {
@@ -93,19 +95,49 @@ fn merge(
     spans
 }
 
-/// Highlight the old and new file text separately, so multi-line constructs
-/// are parsed with correct state, and return spans for every diff line.
-/// Returns an empty list when the file is unsupported or too large.
-#[cfg(test)]
-pub fn highlight(path: &Path, lines: &[DiffLine]) -> LineSpans {
-    highlight_until(path, lines, &|| false)
+/// Load the syntax definitions ahead of the first file.
+pub fn warm_up() {
+    assets();
 }
 
-/// Like [`highlight`], but gives up (returning an empty list) once
-/// `cancelled` returns true; it is polled every few hundred lines.
-pub fn highlight_until(path: &Path, lines: &[DiffLine], cancelled: &dyn Fn() -> bool) -> LineSpans {
+/// Parser and colour state after the lines of one side of the diff.
+#[derive(Clone, PartialEq)]
+struct Side {
+    parser: ParseState,
+    dark: HighlightState,
+    light: HighlightState,
+}
+
+impl Side {
+    /// Advance over `text` (ending in a newline) and return its spans.
+    fn line(&mut self, text: &str, dark: &Highlighter, light: &Highlighter) -> Option<Vec<Span>> {
+        let ops = self.parser.parse_line(text, &assets().syntaxes).ok()?;
+        let runs = |state: &mut HighlightState, highlighter: &Highlighter| {
+            RangedHighlightIterator::new(state, &ops, text, highlighter)
+                .map(|(style, _, range)| (color(style.foreground), range))
+                .collect::<Vec<_>>()
+        };
+        let dark_runs = runs(&mut self.dark, dark);
+        let light_runs = runs(&mut self.light, light);
+        Some(merge(&dark_runs, &light_runs, text.len() - 1))
+    }
+}
+
+/// Highlight a whole-file diff from the top, handing over the spans of every
+/// [`PART_LINES`] lines as soon as they are known. `publish` returns whether
+/// to go on. Unsupported and very large files publish nothing.
+///
+/// The old and new text are highlighted separately, so multi-line constructs
+/// keep correct state on both sides. The sides share one state until a change
+/// makes them differ and again once they agree, so unchanged text is parsed
+/// only once.
+pub fn highlight_parts(
+    path: &Path,
+    lines: &[DiffLine],
+    publish: &mut dyn FnMut(usize, LineSpans) -> bool,
+) {
     if lines.iter().map(|line| line.text.len() + 1).sum::<usize>() > MAX_FILE_BYTES {
-        return Vec::new();
+        return;
     }
     let assets = assets();
     let first_line = lines
@@ -113,65 +145,78 @@ pub fn highlight_until(path: &Path, lines: &[DiffLine], cancelled: &dyn Fn() -> 
         .find(|line| line.kind != LineKind::Note)
         .map_or("", |line| line.text.as_str());
     let Some(syntax) = find_syntax(&assets.syntaxes, path, first_line) else {
-        return Vec::new();
+        return;
     };
     let dark = Highlighter::new(&assets.dark);
     let light = Highlighter::new(&assets.light);
-    let mut out = vec![Vec::new(); lines.len()];
-    // The old side only needs parsing up to its last removed line.
+    // The old side matters only up to its last removed line.
     let last_removed = lines
         .iter()
         .rposition(|line| line.kind == LineKind::Removed);
-    for new in [false, true] {
-        let end = if new {
-            lines.len()
-        } else {
-            match last_removed {
-                Some(last) => last + 1,
-                None => continue,
-            }
-        };
-        let mut parser = ParseState::new(syntax);
-        let mut dark_state = HighlightState::new(&dark, ScopeStack::new());
-        let mut light_state = HighlightState::new(&light, ScopeStack::new());
-        let mut text = String::new();
-        for (index, line) in lines[..end].iter().enumerate() {
-            if index % 256 == 0 && cancelled() {
-                return Vec::new();
-            }
-            let (present, store) = match line.kind {
-                LineKind::Context => (true, new),
-                LineKind::Added => (new, new),
-                LineKind::Removed => (!new, !new),
-                LineKind::Note => (false, false),
-            };
-            if !present || line.text.len() > MAX_LINE_BYTES {
+    let mut new = Side {
+        parser: ParseState::new(syntax),
+        dark: HighlightState::new(&dark, ScopeStack::new()),
+        light: HighlightState::new(&light, ScopeStack::new()),
+    };
+    // The old side, while it differs from the new one.
+    let mut old: Option<Side> = None;
+    let mut text = String::new();
+    for (part, chunk) in lines.chunks(PART_LINES).enumerate() {
+        let mut out = vec![Vec::new(); chunk.len()];
+        for (offset, line) in chunk.iter().enumerate() {
+            if line.kind == LineKind::Note || line.text.len() > MAX_LINE_BYTES {
                 continue;
+            }
+            let old_matters = last_removed.is_some_and(|last| part * PART_LINES + offset <= last);
+            if !old_matters {
+                old = None;
             }
             text.clear();
             text.push_str(&line.text);
             text.push('\n');
-            let Ok(ops) = parser.parse_line(&text, &assets.syntaxes) else {
-                break;
+            let spans = match line.kind {
+                LineKind::Removed => old
+                    .get_or_insert_with(|| new.clone())
+                    .line(&text, &dark, &light),
+                LineKind::Added => {
+                    if old_matters && old.is_none() {
+                        old = Some(new.clone());
+                    }
+                    new.line(&text, &dark, &light)
+                }
+                _ => {
+                    if old.as_ref() == Some(&new) {
+                        old = None;
+                    }
+                    if let Some(old) = &mut old {
+                        old.line(&text, &dark, &light);
+                    }
+                    new.line(&text, &dark, &light)
+                }
             };
-            let runs = |state: &mut HighlightState, highlighter: &Highlighter| {
-                RangedHighlightIterator::new(state, &ops, &text, highlighter)
-                    .map(|(style, _, range)| (color(style.foreground), range))
-                    .collect::<Vec<_>>()
+            let Some(spans) = spans else {
+                return;
             };
-            let dark_runs = runs(&mut dark_state, &dark);
-            let light_runs = runs(&mut light_state, &light);
-            if store {
-                out[index] = merge(&dark_runs, &light_runs, line.text.len());
-            }
+            out[offset] = spans;
+        }
+        if !publish(part, out) {
+            return;
         }
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn highlight(path: &Path, lines: &[DiffLine]) -> LineSpans {
+        let mut out = Vec::new();
+        highlight_parts(path, lines, &mut |_, part| {
+            out.extend(part);
+            true
+        });
+        out
+    }
 
     fn line(kind: LineKind, text: &str) -> DiffLine {
         DiffLine {
@@ -183,10 +228,55 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_highlighting_returns_nothing() {
-        let lines = [line(LineKind::Added, "fn main() {}")];
-        assert!(highlight_until(Path::new("a.rs"), &lines, &|| true).is_empty());
-        assert_eq!(highlight(Path::new("a.rs"), &lines).len(), 1);
+    fn publishes_parts_in_order_until_told_to_stop() {
+        let lines = vec![line(LineKind::Added, "fn main() {}"); PART_LINES * 2 + 1];
+        let mut parts = Vec::new();
+        highlight_parts(Path::new("a.rs"), &lines, &mut |part, spans| {
+            parts.push((part, spans.len()));
+            part < 1
+        });
+        assert_eq!(parts, [(0, PART_LINES), (1, PART_LINES)]);
+        assert_eq!(highlight(Path::new("a.rs"), &lines).len(), lines.len());
+    }
+
+    /// Sharing state between the sides must not change any colour.
+    #[test]
+    fn shared_state_matches_highlighting_each_side_alone() {
+        use LineKind::*;
+        let lines: Vec<_> = [
+            (Context, "fn main() {"),
+            (Added, "    /* opened on the new side only"),
+            (Context, "    let a = \"text\"; // both"),
+            (Removed, "    let b = 'x'; /* and on the old"),
+            (Added, "    closed */ let b = 2;"),
+            (Context, "    let c = 3; */"),
+            (Context, "    let d = \"four\";"),
+            (Removed, "    let e = r#\"raw"),
+            (Removed, "    still raw\"#;"),
+            (Added, "    let e = 5;"),
+            (Context, "    let f = 6;"),
+            (Added, "    let g = 7;"),
+            (Context, "}"),
+        ]
+        .into_iter()
+        .map(|(kind, text)| line(kind, text))
+        .collect();
+        let shared = highlight(Path::new("a.rs"), &lines);
+        for side in [Removed, Added] {
+            let kept: Vec<usize> = (0..lines.len())
+                .filter(|&i| lines[i].kind == Context || lines[i].kind == side)
+                .collect();
+            let alone: Vec<_> = kept
+                .iter()
+                .map(|&i| line(Context, &lines[i].text))
+                .collect();
+            let alone = highlight(Path::new("a.rs"), &alone);
+            for (&index, expected) in kept.iter().zip(&alone) {
+                if lines[index].kind == side || side == Added {
+                    assert_eq!(&shared[index], expected, "{side:?} line {index}");
+                }
+            }
+        }
     }
 
     #[test]

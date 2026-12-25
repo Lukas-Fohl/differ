@@ -1,12 +1,12 @@
 //! Keyboard navigation, the shortcuts overlay and their pure helpers.
 
 use super::{FileKey, HunkAction, Viewer, adjust_code_zoom, file_id, file_key, set_code_zoom};
-use bevy_egui::egui::{self, Key, Modifiers};
 use differ::{
     git::{Comparison, FileDiff, LineKind},
     patch,
     view::DisplayRow,
 };
+use eframe::egui::{self, Key, Modifiers};
 use std::{cmp::Ordering, path::Path};
 
 /// Rows of context kept above a change block after jumping to it.

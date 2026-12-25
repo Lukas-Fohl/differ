@@ -5,14 +5,21 @@ edition = "2024"
 description = "A minimal desktop Git diff viewer"
 
 [dependencies]
-bevy = { version = "=0.17.3", default-features = false, features = ["std", "async_executor", "multi_threaded", "bevy_log", "bevy_winit", "bevy_render", "bevy_core_pipeline", "bevy_window", "bevy_asset", "bevy_image", "bevy_camera", "bevy_color", "bevy_shader", "x11", "wayland", "default_font"] }
-bevy_egui = { version = "=0.38.0", default-features = false, features = ["render", "default_fonts", "manage_clipboard"] }
+eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 rfd = "=0.17.2"
-syntect = { version = "=5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+syntect = { version = "=5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
 
 [dev-dependencies]
 egui_kittest = { version = "=0.33.3", features = ["wgpu", "snapshot"] }
-# egui_kittest renders with wgpu 27 (Bevy uses 26). Bevy turns on
-# codespan-reporting's `termcolor` feature, and naga 27 only compiles with that
-# when its own `termcolor` feature is on as well.
-naga = { version = "=27.0.3", features = ["termcolor"] }
+
+# Drawing and highlighting are many times slower without optimisation, so
+# `cargo run` optimises dependencies fully and the app itself a little.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

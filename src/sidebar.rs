@@ -1,11 +1,11 @@
 //! Changed-file sidebar: folder tree or flat list, filter, line counts, staging controls.
 
 use crate::{Viewer, status_color, theme};
-use bevy_egui::egui;
 use differ::{
     git::{Comparison, DiffStat},
     view,
 };
+use eframe::egui;
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::{OsStr, OsString},
@@ -319,13 +319,29 @@ struct RowResponse {
     button_clicked: bool,
 }
 
-fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowResponse {
-    let dark = ui.visuals().dark_mode;
-    let height = ui
-        .spacing()
+fn row_height(ui: &egui::Ui) -> f32 {
+    ui.spacing()
         .interact_size
         .y
-        .max(ui.text_style_height(&egui::TextStyle::Button) + 4.0);
+        .max(ui.text_style_height(&egui::TextStyle::Button) + 4.0)
+}
+
+/// Leave the space of a row that is scrolled out of view without building it.
+/// Returns false, doing nothing, if the row is in view.
+fn skip_row(ui: &mut egui::Ui, right_edge: f32) -> bool {
+    let height = row_height(ui);
+    let min = ui.cursor().min;
+    let size = egui::vec2((right_edge - min.x).max(height), height);
+    if ui.is_rect_visible(egui::Rect::from_min_size(min, size)) {
+        return false;
+    }
+    ui.allocate_space(size);
+    true
+}
+
+fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row) -> RowResponse {
+    let dark = ui.visuals().dark_mode;
+    let height = row_height(ui);
     let pad = ui.spacing().button_padding.x;
     let gap = 6.0;
     let caret_width = if spec.reserve_caret || spec.caret.is_some() {
@@ -615,6 +631,10 @@ fn stage_menu_item(
 }
 
 fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, name: &str) {
+    // The selected row is always built, so the keyboard can scroll to it.
+    if out.selected != Some(index) && skip_row(ui, cx.right_edge) {
+        return;
+    }
     let file = &cx.c.files[index];
     let status = file.status.chars().next().unwrap_or('M');
     let partial = cx.c.working_tree && cx.partial.contains(file.path.as_path());
@@ -705,6 +725,16 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
         } else {
             state.openness(ui.ctx())
         };
+        if skip_row(ui, cx.right_edge) {
+            if cx.filtering {
+                ui.indent(id, |ui| show_tree(ui, cx, out, child, &path));
+            } else {
+                state.show_body_unindented(ui, |ui| {
+                    ui.indent(id, |ui| show_tree(ui, cx, out, child, &path));
+                });
+            }
+            continue;
+        }
         let indices = child.visible_indices(cx.visible);
         let button = cx.stage_button(&indices, "all changed files in this folder");
         let response = row(

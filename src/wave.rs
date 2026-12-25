@@ -2,8 +2,8 @@
 //! above the centre line and deletions below it. Click a pulse to open it.
 
 use crate::{Viewer, keys, theme};
-use bevy_egui::egui::{self, Rect, pos2, vec2};
 use differ::git::{Comparison, DiffStat};
+use eframe::egui::{self, Rect, pos2, vec2};
 
 /// Distance between the strokes a pulse is drawn with.
 const PITCH: f32 = 4.0;

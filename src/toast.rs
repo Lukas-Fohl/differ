@@ -3,7 +3,7 @@
 //! Info toasts expire after [`INFO_LIFETIME`]; errors stay until dismissed.
 //! Background threads can report through [`Toasts::sender`].
 
-use bevy_egui::egui;
+use eframe::egui;
 use std::{
     collections::HashMap,
     sync::mpsc,

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -76,6 +77,109 @@ pub fn refs_snapshot(repo: &Path) -> Result<Vec<u8>, String> {
     let symbolic = git(repo, &[arg("symbolic-ref"), arg("--quiet"), arg("HEAD")])?;
     refs.extend(symbolic.stdout);
     Ok(refs)
+}
+
+/// Everything a refresh depends on, cheap enough to take every second. Two
+/// equal snapshots mean that no diff can have changed (apart from Git
+/// configuration, which callers cover with an occasional full refresh).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub refs: Vec<u8>,
+    /// Per changed path: its `git status` entry, which names the HEAD and
+    /// index contents, and the working-tree file's metadata.
+    pub files: HashMap<PathBuf, Vec<u8>>,
+}
+
+impl Snapshot {
+    /// Whether every diff of `path` is the same in both snapshots.
+    pub fn same_file(&self, other: &Self, path: &Path) -> bool {
+        let stamp = self.files.get(path);
+        stamp.is_some() && stamp == other.files.get(path)
+    }
+}
+
+/// Take a [`Snapshot`]; changed files are included only for the working tree.
+/// `repo` must be the root of the checkout.
+pub fn snapshot(repo: &Path, working_tree: bool) -> Result<Snapshot, String> {
+    std::thread::scope(|scope| {
+        let refs = scope.spawn(|| refs_snapshot(repo));
+        let files = if working_tree {
+            status_stamps(repo)?
+        } else {
+            HashMap::new()
+        };
+        Ok(Snapshot {
+            refs: join(refs)?,
+            files,
+        })
+    })
+}
+
+fn join<T>(thread: std::thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
+    thread
+        .join()
+        .unwrap_or_else(|_| Err("a repository task failed unexpectedly".into()))
+}
+
+fn status_stamps(repo: &Path) -> Result<HashMap<PathBuf, Vec<u8>>, String> {
+    let raw = checked(
+        repo,
+        &[
+            arg("status"),
+            arg("--porcelain=v2"),
+            arg("-z"),
+            arg("--untracked-files=all"),
+            arg("--find-renames"),
+        ],
+    )?;
+    let mut stamps = HashMap::new();
+    let mut fields = nul_fields(&raw);
+    while let Some(entry) = fields.next() {
+        // Fields before the path, which may itself contain spaces.
+        let (skip, renamed) = match entry[0] {
+            b'1' => (8, false),
+            b'2' => (9, true),
+            b'u' => (10, false),
+            b'?' => (1, false),
+            _ => continue,
+        };
+        let path = entry
+            .splitn(skip + 1, |byte| *byte == b' ')
+            .nth(skip)
+            .ok_or("malformed NUL-delimited status from git")?;
+        let path = path_from_bytes(path);
+        let mut stamp = entry.to_vec();
+        if renamed {
+            stamp.push(0);
+            stamp.extend(fields.next().unwrap_or_default());
+        }
+        stamp.push(0);
+        stamp.extend(file_stamp(&repo.join(&path)).into_bytes());
+        stamps.insert(path, stamp);
+    }
+    Ok(stamps)
+}
+
+/// Metadata that changes whenever a file's contents are written.
+fn file_stamp(path: &Path) -> String {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return "missing".into();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{} {} {}.{} {}.{}",
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    format!("{} {:?}", metadata.len(), metadata.modified().ok())
 }
 
 pub fn commit_history(
@@ -278,7 +382,93 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// An earlier comparison whose line counts can be reused for files that have
+/// not changed since.
+#[derive(Clone, Copy)]
+pub struct Known<'a> {
+    pub comparison: &'a Comparison,
+    pub before: &'a Snapshot,
+    pub now: &'a Snapshot,
+}
+
+impl Known<'_> {
+    /// Copy known counts into `files`; returns the entries without one.
+    fn fill(&self, files: &mut [ChangedFile]) -> Vec<usize> {
+        let old: HashMap<_, _> = self
+            .comparison
+            .files
+            .iter()
+            .map(|file| ((&file.path, file.staged), file))
+            .collect();
+        let mut unknown = Vec::new();
+        for (index, file) in files.iter_mut().enumerate() {
+            let earlier = old.get(&(&file.path, file.staged)).filter(|old| {
+                old.old_path == file.old_path
+                    && old.status == file.status
+                    && old.untracked == file.untracked
+                    && self.before.same_file(self.now, &file.path)
+            });
+            match earlier {
+                Some(earlier) => file.stat = earlier.stat,
+                None => unknown.push(index),
+            }
+        }
+        unknown
+    }
+}
+
+/// With more files than this to count, count all instead of naming each one.
+const COUNT_BY_PATH_LIMIT: usize = 100;
+
+/// The files of one diff with their line counts.
 fn changed_files(
+    repo: &Path,
+    old: Option<&str>,
+    new: Option<&str>,
+    staged: bool,
+    known: Option<Known>,
+) -> Result<Vec<ChangedFile>, String> {
+    let (mut files, stats) = std::thread::scope(|scope| {
+        let all = known
+            .is_none()
+            .then(|| scope.spawn(|| numstat(repo, old, new, staged, &[])));
+        let mut files = file_statuses(repo, old, new, staged)?;
+        let stats = match (all, known) {
+            (Some(all), _) => join(all)?,
+            (None, Some(known)) => {
+                let unknown = known.fill(&mut files);
+                if unknown.is_empty() {
+                    return Ok((files, None));
+                }
+                let mut paths = Vec::new();
+                if unknown.len() <= COUNT_BY_PATH_LIMIT {
+                    for &index in &unknown {
+                        let file = &files[index];
+                        paths.push(literal_pathspec(&file.path));
+                        if file.old_path != file.path {
+                            paths.push(literal_pathspec(&file.old_path));
+                        }
+                    }
+                }
+                let stats = numstat(repo, old, new, staged, &paths)?;
+                for index in unknown {
+                    files[index].stat = stats.get(&files[index].path).copied();
+                }
+                return Ok((files, None));
+            }
+            (None, None) => unreachable!("counts are either known or requested"),
+        };
+        Ok::<_, String>((files, Some(stats)))
+    })?;
+    if let Some(stats) = stats {
+        for file in &mut files {
+            file.stat = stats.get(&file.path).copied();
+        }
+    }
+    Ok(files)
+}
+
+fn file_statuses(
     repo: &Path,
     old: Option<&str>,
     new: Option<&str>,
@@ -337,19 +527,17 @@ fn changed_files(
             });
         }
     }
-    let stats = numstat(repo, old, new, staged)?;
-    for file in &mut files {
-        file.stat = stats.get(&file.path).copied();
-    }
     Ok(files)
 }
 
+/// Line counts of a diff, limited to `paths` unless that is empty.
 fn numstat(
     repo: &Path,
     old: Option<&str>,
     new: Option<&str>,
     staged: bool,
-) -> Result<std::collections::HashMap<PathBuf, DiffStat>, String> {
+    paths: &[OsString],
+) -> Result<HashMap<PathBuf, DiffStat>, String> {
     let mut args = vec![
         arg("diff"),
         arg("--numstat"),
@@ -364,13 +552,14 @@ fn numstat(
         args.extend([arg(old), arg(new)]);
     }
     args.push(arg("--"));
+    args.extend_from_slice(paths);
     parse_numstat(&checked(repo, &args)?)
 }
 
 /// Parse `git diff --numstat -z`, keyed by the new path of each entry.
-fn parse_numstat(raw: &[u8]) -> Result<std::collections::HashMap<PathBuf, DiffStat>, String> {
+fn parse_numstat(raw: &[u8]) -> Result<HashMap<PathBuf, DiffStat>, String> {
     let fields: Vec<&[u8]> = nul_fields(raw).collect();
-    let mut stats = std::collections::HashMap::new();
+    let mut stats = HashMap::new();
     let mut i = 0;
     while i < fields.len() {
         let mut parts = fields[i].splitn(3, |b| *b == b'\t');
@@ -417,7 +606,7 @@ fn untracked_stat(path: &Path) -> Option<DiffStat> {
     })
 }
 
-fn untracked_files(repo: &Path) -> Result<Vec<ChangedFile>, String> {
+fn untracked_files(repo: &Path, known: Option<Known>) -> Result<Vec<ChangedFile>, String> {
     let raw = checked(
         repo,
         &[
@@ -427,11 +616,11 @@ fn untracked_files(repo: &Path) -> Result<Vec<ChangedFile>, String> {
             arg("-z"),
         ],
     )?;
-    Ok(nul_fields(&raw)
+    let mut files: Vec<_> = nul_fields(&raw)
         .map(|path| {
             let path = path_from_bytes(path);
             ChangedFile {
-                stat: untracked_stat(&repo.join(&path)),
+                stat: None,
                 path: path.clone(),
                 old_path: path,
                 status: "A".to_owned(),
@@ -439,26 +628,30 @@ fn untracked_files(repo: &Path) -> Result<Vec<ChangedFile>, String> {
                 staged: false,
             }
         })
-        .collect())
+        .collect();
+    let uncounted = match known {
+        Some(known) => known.fill(&mut files),
+        None => (0..files.len()).collect(),
+    };
+    for index in uncounted {
+        files[index].stat = untracked_stat(&repo.join(&files[index].path));
+    }
+    Ok(files)
 }
 
 pub fn compare(repo: &Path, target: Target) -> Result<Comparison, String> {
-    let repo = normalize_repo(repo)?;
-    let (old, new, label, working_tree) = match target {
-        Target::Worktree => {
-            let branch = checked(
-                &repo,
-                &[arg("symbolic-ref"), arg("--short"), arg("-q"), arg("HEAD")],
-            )
-            .map(|name| String::from_utf8_lossy(&name).trim().to_owned())
-            .unwrap_or_else(|_| "detached HEAD".to_owned());
-            (
-                "INDEX".to_owned(),
-                "WORKTREE".to_owned(),
-                format!("Working-tree changes · {branch}"),
-                true,
-            )
-        }
+    compare_root(normalize_repo(repo)?, target, None)
+}
+
+/// [`compare`] for `repo` already known to be the root of the checkout,
+/// reusing line counts of `known` for files that did not change.
+pub fn compare_root(
+    repo: PathBuf,
+    target: Target,
+    known: Option<Known>,
+) -> Result<Comparison, String> {
+    let (old, new, label) = match target {
+        Target::Worktree => return compare_working_tree(repo, known),
         Target::Branch(branch) => {
             let head = resolve(&repo, "HEAD")?;
             let refname = if branch.starts_with("refs/") {
@@ -467,7 +660,7 @@ pub fn compare(repo: &Path, target: Target) -> Result<Comparison, String> {
                 format!("refs/heads/{branch}")
             };
             let target = resolve(&repo, &refname)?;
-            (head, target, branch, false)
+            (head, target, branch)
         }
         Target::Commit(commit) => {
             let new = resolve(&repo, &commit)?;
@@ -494,33 +687,51 @@ pub fn compare(repo: &Path, target: Target) -> Result<Comparison, String> {
                 .trim()
                 .to_owned(),
             };
-            (old, new, commit, false)
+            (old, new, commit)
         }
     };
-    let files = if working_tree {
-        let mut files = changed_files(&repo, None, None, false)?;
-        files.extend(untracked_files(&repo)?);
-        files.extend(changed_files(&repo, None, None, true)?);
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        files
-    } else {
-        changed_files(&repo, Some(&old), Some(&new), false)?
-    };
-    let label = if working_tree {
-        label
-    } else {
-        format!(
-            "{} → {} ({label})",
-            short_hash(&repo, &old)?,
-            short_hash(&repo, &new)?
-        )
-    };
+    let (files, old_short, new_short) = std::thread::scope(|scope| {
+        let files = scope.spawn(|| changed_files(&repo, Some(&old), Some(&new), false, None));
+        let old_short = scope.spawn(|| short_hash(&repo, &old));
+        let new_short = short_hash(&repo, &new)?;
+        Ok::<_, String>((join(files)?, join(old_short)?, new_short))
+    })?;
     Ok(Comparison {
+        label: format!("{old_short} → {new_short} ({label})"),
         repo,
         old,
         new,
-        label,
-        working_tree,
+        working_tree: false,
+        files,
+    })
+}
+
+fn compare_working_tree(repo: PathBuf, known: Option<Known>) -> Result<Comparison, String> {
+    let (branch, files) = std::thread::scope(|scope| {
+        let branch = scope.spawn(|| {
+            checked(
+                &repo,
+                &[arg("symbolic-ref"), arg("--short"), arg("-q"), arg("HEAD")],
+            )
+        });
+        let untracked = scope.spawn(|| untracked_files(&repo, known));
+        let staged = scope.spawn(|| changed_files(&repo, None, None, true, known));
+        let mut files = changed_files(&repo, None, None, false, known)?;
+        files.extend(join(untracked)?);
+        files.extend(join(staged)?);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let branch = join(branch).map_or_else(
+            |_| "detached HEAD".to_owned(),
+            |name| String::from_utf8_lossy(&name).trim().to_owned(),
+        );
+        Ok::<_, String>((branch, files))
+    })?;
+    Ok(Comparison {
+        repo,
+        old: "INDEX".to_owned(),
+        new: "WORKTREE".to_owned(),
+        label: format!("Working-tree changes · {branch}"),
+        working_tree: true,
         files,
     })
 }

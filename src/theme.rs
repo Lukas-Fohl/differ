@@ -3,7 +3,7 @@
 //! Everything derives from the two inks of a diff, mint for added and coral
 //! for removed, over a dusk (dark) or dawn (light) gradient, with one accent.
 
-use bevy_egui::egui::{
+use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2,
 };
 

@@ -1,5 +1,6 @@
 mod highlight;
 mod keys;
+mod loader;
 mod settings;
 mod sidebar;
 mod theme;
@@ -8,20 +9,18 @@ mod toast;
 mod ui_tests;
 mod wave;
 
-use bevy::prelude::*;
-use bevy::winit::WinitSettings;
-use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use differ::{
     actions, cli,
     git::{self, Comparison, FileDiff, LineKind},
     labels, overview, patch, projects, view, worddiff,
 };
+use eframe::egui;
 use settings::Settings;
 use sidebar::Tree;
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::{Arc, OnceLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -36,21 +35,35 @@ struct Prepared {
     functions: Vec<usize>,
     /// Digits of the largest line number, to size the line-number gutter.
     number_digits: usize,
-    decorations: OnceLock<Decorations>,
+    /// Changed words of paired lines.
+    emphasis: worddiff::Emphasis,
+    /// Syntax colours, filled in from the top on another thread; one entry
+    /// per [`highlight::PART_LINES`] lines.
+    syntax: Vec<OnceLock<highlight::LineSpans>>,
     decorating: AtomicBool,
 }
 
-/// Word-level emphasis and syntax colors; computed once per prepared file,
-/// off the UI thread.
-struct Decorations {
-    emphasis: worddiff::Emphasis,
-    syntax: highlight::LineSpans,
+/// The running window's context, so that worker threads can wake the UI. It
+/// only draws when something happens. Unset in tests.
+static UI: OnceLock<egui::Context> = OnceLock::new();
+
+fn wake_ui() {
+    if let Some(ctx) = UI.get() {
+        ctx.request_repaint();
+    }
 }
 
-/// Files with less text than this are decorated synchronously by the worker
-/// (tens of milliseconds), so they appear highlighted immediately; larger
-/// ones are decorated on a separate thread after the plain diff is shown.
-const SYNC_DECORATE_BYTES: usize = 8 * 1024;
+/// Sends results to the UI thread and wakes it.
+#[derive(Clone)]
+struct Events(mpsc::Sender<Event>);
+
+impl Events {
+    fn send(&self, event: Event) {
+        if self.0.send(event).is_ok() {
+            wake_ui();
+        }
+    }
+}
 
 impl Prepared {
     fn new(diff: FileDiff) -> Self {
@@ -63,51 +76,65 @@ impl Prepared {
             .collect();
         let functions = view::function_lines(&diff.rows);
         let number_digits = view::line_number_digits(&diff.rows);
+        let emphasis = worddiff::emphasis(&diff.rows);
+        let syntax = diff
+            .rows
+            .chunks(highlight::PART_LINES)
+            .map(|_| OnceLock::new())
+            .collect();
         Self {
             diff,
             layouts,
             line_widths,
             functions,
             number_digits,
-            decorations: OnceLock::new(),
+            emphasis,
+            syntax,
             decorating: AtomicBool::new(false),
         }
     }
 
-    fn text_bytes(&self) -> usize {
-        self.diff.rows.iter().map(|row| row.text.len() + 1).sum()
+    /// Syntax colours of a diff line, once known.
+    fn line_syntax(&self, line: usize) -> &[highlight::Span] {
+        self.syntax
+            .get(line / highlight::PART_LINES)
+            .and_then(OnceLock::get)
+            .and_then(|part| part.get(line % highlight::PART_LINES))
+            .map_or(&[], Vec::as_slice)
     }
 
-    fn compute_decorations(&self, path: &std::path::Path, cancelled: &dyn Fn() -> bool) {
-        let syntax = highlight::highlight_until(path, &self.diff.rows, cancelled);
-        if cancelled() {
-            return;
-        }
-        let _ = self.decorations.set(Decorations {
-            emphasis: worddiff::emphasis(&self.diff.rows),
-            syntax,
+    /// Compute syntax colours on the calling thread.
+    #[cfg(test)]
+    fn decorate(&self, path: &std::path::Path) {
+        self.decorating.store(true, Ordering::Relaxed);
+        highlight::highlight_parts(path, &self.diff.rows, &mut |part, spans| {
+            let _ = self.syntax[part].set(spans);
+            true
         });
     }
 
-    /// Decorate on the calling thread unless that is already under way.
-    fn decorate(&self, path: &std::path::Path) {
-        if !self.decorating.swap(true, Ordering::Relaxed) {
-            self.compute_decorations(path, &|| false);
-        }
-    }
-
-    /// Decorate on a background thread unless that is already under way. The
-    /// work stops early once nothing else holds this file.
-    fn decorate_in_background(self: &Arc<Self>, path: &std::path::Path) {
+    /// Compute syntax colours on a background thread unless that is already
+    /// under way. The work stops early once nothing else holds this file. The
+    /// returned channel yields once the first lines are done, and closes when
+    /// there is nothing to wait for.
+    fn decorate_in_background(self: &Arc<Self>, path: &std::path::Path) -> mpsc::Receiver<()> {
+        let (ready, first_part) = mpsc::channel();
         if self.decorating.swap(true, Ordering::Relaxed) {
-            return;
+            return first_part;
         }
         let prepared = self.clone();
         let path = path.to_owned();
         thread::spawn(move || {
-            let abandoned = || Arc::strong_count(&prepared) <= 1;
-            prepared.compute_decorations(&path, &abandoned);
+            highlight::highlight_parts(&path, &prepared.diff.rows, &mut |part, spans| {
+                let _ = prepared.syntax[part].set(spans);
+                if part == 0 {
+                    let _ = ready.send(());
+                }
+                wake_ui();
+                Arc::strong_count(&prepared) > 1
+            });
         });
+        first_part
     }
 }
 
@@ -143,10 +170,12 @@ fn file_id(c: &Comparison, index: usize) -> egui::Id {
     egui::Id::new((&c.repo, file_key(&c.files[index])))
 }
 fn find_file(c: &Comparison, key: &FileKey) -> Option<usize> {
+    find_exact(c, key).or_else(|| c.files.iter().position(|file| file.path == key.0))
+}
+fn find_exact(c: &Comparison, key: &FileKey) -> Option<usize> {
     c.files
         .iter()
-        .position(|file| file_key(file) == *key)
-        .or_else(|| c.files.iter().position(|file| file.path == key.0))
+        .position(|file| file.staged == key.1 && file.path == key.0)
 }
 fn read_history(
     repo: &std::path::Path,
@@ -182,6 +211,13 @@ struct RefreshRequest {
     source: Option<String>,
     limit: usize,
     refs: Option<Vec<u8>>,
+    /// The entry to select after staging; it is loaded instead of `follow`.
+    advance_to: Option<FileKey>,
+    /// State of the repository when `comparison` was read. Unchanged files
+    /// keep their line counts.
+    snapshot: Option<Arc<git::Snapshot>>,
+    /// Do the whole refresh even if the snapshot has not changed.
+    force: bool,
     load: git::LoadOptions,
 }
 struct RefreshResult {
@@ -190,10 +226,71 @@ struct RefreshResult {
     refs: Vec<u8>,
     history: Option<Result<History, String>>,
     branches_on_history_error: Option<git::Branches>,
+    snapshot: Arc<git::Snapshot>,
 }
-fn refresh(request: &RefreshRequest) -> Result<RefreshResult, String> {
+
+/// What the UI is showing, for the worker while it watches for changes.
+#[derive(Default)]
+struct Watch {
+    focused: AtomicBool,
+    selected: Mutex<Option<FileKey>>,
+}
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Refresh now, and when nothing has changed keep looking once per interval,
+/// so an idle window neither draws nor wakes. Gives up (sending `Unchanged`)
+/// when the window loses focus, a full refresh is due or the request is
+/// outdated. Returns a request that arrived in the meantime.
+fn watch(
+    mut request: RefreshRequest,
+    watch: &Watch,
+    latest_generation: &AtomicU64,
+    requests: &mpsc::Receiver<Request>,
+    events: &Events,
+) -> Option<Request> {
+    let generation = request.generation;
+    let until = Instant::now() + FULL_REFRESH_INTERVAL;
+    loop {
+        if let Some(result) = refresh_if_changed(&request).transpose() {
+            events.send(Event::Refreshed(generation, request.selected, result));
+            return None;
+        }
+        request.force = false;
+        let next = match requests.recv_timeout(REFRESH_INTERVAL) {
+            Ok(next) => Some(next),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        };
+        if next.is_some()
+            || !watch.focused.load(Ordering::Relaxed)
+            || latest_generation.load(Ordering::Relaxed) != generation
+            || Instant::now() >= until
+        {
+            events.send(Event::Unchanged(generation));
+            return next;
+        }
+        // Read the file on screen now, not the one from when this began.
+        if let Ok(selected) = watch.selected.lock() {
+            request.selected = selected.clone();
+        }
+    }
+}
+
+/// Look for changes and read them; `None` if there are none.
+fn refresh_if_changed(request: &RefreshRequest) -> Result<Option<RefreshResult>, String> {
+    let working_tree = matches!(request.target, git::Target::Worktree);
+    // Taken before anything is read, so a later edit shows in the next one.
+    let snapshot = Arc::new(git::snapshot(&request.comparison.repo, working_tree)?);
+    let unchanged = !request.force
+        && request.follow.is_none()
+        && request.refs.as_ref() == Some(&snapshot.refs)
+        && request.snapshot.as_ref() == Some(&snapshot);
+    if unchanged {
+        return Ok(None);
+    }
     let repo = &request.comparison.repo;
-    let refs = git::refs_snapshot(repo)?;
+    let refs = snapshot.refs.clone();
     let history = (request.refs.as_ref() != Some(&refs))
         .then(|| read_history(repo, request.source.clone(), request.limit));
     let branches_on_history_error = if history.as_ref().is_some_and(Result::is_err) {
@@ -204,35 +301,56 @@ fn refresh(request: &RefreshRequest) -> Result<RefreshResult, String> {
     let comparison = if matches!(request.target, git::Target::Commit(_)) {
         request.comparison.clone()
     } else {
-        Arc::new(git::compare(repo, request.target.clone())?)
+        let known = request
+            .snapshot
+            .as_deref()
+            .filter(|_| working_tree && !request.force)
+            .map(|before| git::Known {
+                comparison: &request.comparison,
+                before,
+                now: &snapshot,
+            });
+        Arc::new(git::compare_root(
+            repo.clone(),
+            request.target.clone(),
+            known,
+        )?)
     };
     let selected = request
-        .follow
+        .advance_to
         .as_ref()
-        .or(request.selected.as_ref())
-        .and_then(|key| find_file(&comparison, key))
+        .and_then(|key| find_exact(&comparison, key))
+        .or_else(|| {
+            let key = request.follow.as_ref().or(request.selected.as_ref())?;
+            find_file(&comparison, key)
+        })
         .map(|index| {
             git::load_file_with(&comparison, index, request.load)
                 .map(|diff| (index, Arc::new(Prepared::new(diff))))
         })
         .transpose()?;
-    Ok(RefreshResult {
+    Ok(Some(RefreshResult {
         comparison,
         selected,
         refs,
         history,
         branches_on_history_error,
-    })
+        snapshot,
+    }))
 }
 
 enum Event {
     Refreshed(u64, Option<FileKey>, Result<RefreshResult, String>),
+    /// A refresh found nothing new.
+    Unchanged(u64),
     Staging(u64, git::ChangedFile, Result<(), String>),
     /// A change block was staged or unstaged; the file entry to follow.
     HunkStaging(u64, FileKey, Result<(), String>),
     Comparison(u64, git::Target, Result<Arc<Comparison>, String>),
     History(u64, Result<History, String>),
     File(u64, usize, Result<Arc<Prepared>, String>),
+    /// A file request was dropped in favour of newer ones.
+    FileSkipped(u64, usize),
 }
 
 enum Request {
@@ -246,7 +364,6 @@ enum Request {
         Arc<Prepared>,
         std::ops::Range<usize>,
     ),
-    File(u64, usize, Arc<Comparison>, git::LoadOptions),
     Reload {
         generation: u64,
         repo: std::path::PathBuf,
@@ -260,6 +377,10 @@ enum Request {
 struct Viewer {
     events: mpsc::Receiver<Event>,
     requests: mpsc::Sender<Request>,
+    /// File diffs to load, apart from `requests` so neither waits for the other.
+    loads: mpsc::Sender<loader::Load>,
+    /// Tells the worker what is on screen while it watches for changes.
+    on_screen: Arc<Watch>,
     repo_input: String,
     repo: std::path::PathBuf,
     generation: u64,
@@ -277,6 +398,14 @@ struct Viewer {
     was_focused: bool,
     history_source: Option<String>,
     refs: Option<Vec<u8>>,
+    /// Repository state the current comparison was read from.
+    snapshot: Option<Arc<git::Snapshot>>,
+    /// When to refresh in full again, to catch what snapshots cannot see.
+    next_full_refresh: Instant,
+    /// The selected file last requested, while it is being loaded.
+    urgent: Option<usize>,
+    /// The selection (and generation) whose neighbours have been requested.
+    prefetched: Option<(u64, usize)>,
     latest_generation: Arc<AtomicU64>,
     comparison: Option<Arc<Comparison>>,
     tree: Tree,
@@ -299,8 +428,6 @@ struct Viewer {
     hunk_key: Option<HunkAction>,
     advance_to: Option<FileKey>,
     toasts: toast::Toasts,
-    /// OS theme reported by the window system (`Some(true)` = light).
-    system_light: Option<bool>,
     /// Collapsed context the user revealed in Changes mode, per file.
     expansions: HashMap<egui::Id, Expansion>,
     /// Cumulative visual-line offsets of the wrapped layout last shown.
@@ -342,6 +469,7 @@ impl Viewer {
         self.generation += 1;
         self.latest_generation
             .store(self.generation, Ordering::Relaxed);
+        self.urgent = None;
         self.refresh_pending = false;
         self.cache.clear();
         self.requested.clear();
@@ -393,35 +521,41 @@ impl Viewer {
     fn start(options: cli::Options, settings: Settings) -> Self {
         let repo = startup_repo(options.repo, &options.target, settings.last_repo.as_deref());
         let (events_tx, events) = mpsc::channel();
+        let events_tx = Events(events_tx);
         let (requests, requests_rx) = mpsc::channel();
         let repo_input = project_path_for_input(&repo);
         let latest_generation = Arc::new(AtomicU64::new(0));
         let worker_generation = latest_generation.clone();
+        let on_screen = Arc::new(Watch::default());
+        let worker_watch = on_screen.clone();
+        let loads = loader::start(events_tx.clone(), latest_generation.clone());
         thread::spawn(move || {
-            while let Ok(request) = requests_rx.recv() {
+            let mut next = None;
+            while let Some(request) = next.take().or_else(|| requests_rx.recv().ok()) {
                 match request {
                     Request::Refresh(request) => {
                         if worker_generation.load(Ordering::Relaxed) != request.generation {
                             continue;
                         }
-                        let result = refresh(&request);
-                        let _ = events_tx.send(Event::Refreshed(
-                            request.generation,
-                            request.selected,
-                            result,
-                        ));
+                        next = watch(
+                            request,
+                            &worker_watch,
+                            &worker_generation,
+                            &requests_rx,
+                            &events_tx,
+                        );
                     }
                     Request::ToggleStaging(generation, repo, files) => {
                         let result = git::toggle_staging_files(&repo, &files);
                         if let Some(file) = files.into_iter().next() {
-                            let _ = events_tx.send(Event::Staging(generation, file, result));
+                            events_tx.send(Event::Staging(generation, file, result));
                         }
                     }
                     Request::StageHunk(generation, comparison, index, prepared, block) => {
                         let result =
                             git::stage_change_block(&comparison, index, &prepared.diff.rows, block);
                         let file = file_key(&comparison.files[index]);
-                        let _ = events_tx.send(Event::HunkStaging(generation, file, result));
+                        events_tx.send(Event::HunkStaging(generation, file, result));
                     }
                     Request::Reload {
                         generation,
@@ -431,46 +565,39 @@ impl Viewer {
                         limit,
                         select_tip,
                     } => {
-                        let history = read_history(&repo, source, limit);
-                        if select_tip {
-                            target = history
-                                .as_ref()
-                                .ok()
-                                .and_then(|h| h.commits.first())
-                                .map(|c| git::Target::Commit(c.id.clone()))
-                                .unwrap_or(git::Target::Worktree);
-                        }
-                        let result = if select_tip && history.is_err() {
-                            Err(history.as_ref().err().unwrap().clone())
-                        } else {
-                            git::compare(&repo, target.clone()).map(Arc::new)
-                        };
-                        let _ = events_tx.send(Event::History(generation, history));
-                        if events_tx
-                            .send(Event::Comparison(generation, target, result))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Request::File(generation, index, comparison, options) => {
                         if worker_generation.load(Ordering::Relaxed) != generation {
                             continue;
                         }
-                        let result = git::load_file_with(&comparison, index, options)
-                            .map(Prepared::new)
-                            .map(|prepared| {
-                                if prepared.text_bytes() <= SYNC_DECORATE_BYTES {
-                                    prepared.decorate(&comparison.files[index].path);
-                                }
-                                Arc::new(prepared)
+                        if select_tip {
+                            // The history decides what to compare.
+                            let history = read_history(&repo, source, limit);
+                            let tip = history.as_ref().map(|history| {
+                                history
+                                    .commits
+                                    .first()
+                                    .map_or(git::Target::Worktree, |commit| {
+                                        git::Target::Commit(commit.id.clone())
+                                    })
                             });
-                        if events_tx
-                            .send(Event::File(generation, index, result))
-                            .is_err()
-                        {
-                            break;
+                            let result = match tip {
+                                Ok(tip) => {
+                                    target = tip;
+                                    git::compare(&repo, target.clone()).map(Arc::new)
+                                }
+                                Err(error) => Err(error.clone()),
+                            };
+                            events_tx.send(Event::History(generation, history));
+                            events_tx.send(Event::Comparison(generation, target, result));
+                            continue;
                         }
+                        thread::scope(|scope| {
+                            scope.spawn(|| {
+                                let history = read_history(&repo, source, limit);
+                                events_tx.send(Event::History(generation, history));
+                            });
+                            let result = git::compare(&repo, target.clone()).map(Arc::new);
+                            events_tx.send(Event::Comparison(generation, target, result));
+                        });
                     }
                 }
             }
@@ -494,6 +621,8 @@ impl Viewer {
         Self {
             events,
             requests,
+            loads,
+            on_screen,
             repo_input,
             repo,
             generation: 0,
@@ -511,6 +640,10 @@ impl Viewer {
             was_focused: false,
             history_source: source,
             refs: None,
+            snapshot: None,
+            next_full_refresh: Instant::now(),
+            urgent: None,
+            prefetched: None,
             latest_generation,
             comparison: None,
             tree: Tree::default(),
@@ -532,7 +665,6 @@ impl Viewer {
             hunk_key: None,
             advance_to: None,
             toasts: toast::Toasts::default(),
-            system_light: None,
             expansions: HashMap::new(),
             wrap_cache: None,
             row_width_cache: None,
@@ -543,10 +675,7 @@ impl Viewer {
 
     /// Whether the light palette is active, resolving `Theme::System`.
     fn is_light(&self, ctx: &egui::Context) -> bool {
-        let system = ctx
-            .system_theme()
-            .map(|theme| theme == egui::Theme::Light)
-            .or(self.system_light);
+        let system = ctx.system_theme().map(|theme| theme == egui::Theme::Light);
         self.settings.theme.is_light(system)
     }
 
@@ -554,6 +683,14 @@ impl Viewer {
     fn reload_now(&mut self) {
         if self.comparison.is_some() {
             self.refs = None;
+            self.snapshot = None;
+            // Replace a refresh that is still watching for changes.
+            self.generation += 1;
+            self.latest_generation
+                .store(self.generation, Ordering::Relaxed);
+            self.urgent = None;
+            self.refresh_pending = false;
+            self.requested = self.cache.keys().copied().collect();
             self.start_refresh(Instant::now());
         } else {
             let source = self.history_source.clone();
@@ -603,23 +740,20 @@ impl Viewer {
         self.generation += 1;
         self.latest_generation
             .store(self.generation, Ordering::Relaxed);
+        self.urgent = None;
         self.refresh_pending = false;
         self.refresh_error = None;
         self.refs = None;
-        self.next_refresh = Instant::now() + Duration::from_secs(1);
+        self.next_refresh = Instant::now() + REFRESH_INTERVAL;
         self.loading = true;
-        self.comparison = None;
-        self.tree = Tree::default();
-        self.staged_tree = Tree::default();
         self.follow_file = None;
-        self.selected = None;
-        self.cache.clear();
-        self.requested.clear();
-        self.scroll_offsets.clear();
-        self.pending_scroll = None;
-        self.change_cursor = None;
         self.advance_to = None;
-        self.expansions.clear();
+        self.snapshot = None;
+        // Another revision of the same project stays on screen until the new
+        // comparison is there, instead of flashing an empty window.
+        if self.comparison.is_none() {
+            self.reset_view();
+        }
         self.error = None;
         self.staging_error = None;
         self.history_error = None;
@@ -633,8 +767,22 @@ impl Viewer {
         });
     }
 
+    /// Forget everything that belongs to the comparison on screen.
+    fn reset_view(&mut self) {
+        self.comparison = None;
+        self.tree = Tree::default();
+        self.staged_tree = Tree::default();
+        self.selected = None;
+        self.cache.clear();
+        self.requested.clear();
+        self.scroll_offsets.clear();
+        self.pending_scroll = None;
+        self.change_cursor = None;
+        self.expansions.clear();
+    }
+
     fn staging_in_progress(&self) -> bool {
-        self.staging_pending || self.follow_file.is_some()
+        self.loading || self.staging_pending || self.follow_file.is_some()
     }
 
     fn toggle_staging(&mut self, indices: &[usize]) {
@@ -671,6 +819,7 @@ impl Viewer {
         self.generation += 1;
         self.latest_generation
             .store(self.generation, Ordering::Relaxed);
+        self.urgent = None;
         self.refresh_pending = false;
         self.requested.clear();
         self.staging_error = None;
@@ -727,6 +876,7 @@ impl Viewer {
         self.generation += 1;
         self.latest_generation
             .store(self.generation, Ordering::Relaxed);
+        self.urgent = None;
         self.refresh_pending = false;
         self.requested.clear();
         self.staging_error = None;
@@ -755,6 +905,7 @@ impl Viewer {
         let sender = self.toasts.sender();
         match actions::open_in_editor(&path, line, move |error| {
             let _ = sender.send((toast::Kind::Error, error));
+            wake_ui();
         }) {
             Ok(()) => self.toasts.info(format!("Opening {name}")),
             Err(error) => self.toasts.error(error),
@@ -815,8 +966,10 @@ impl Viewer {
     fn schedule_refresh(&mut self, focused: bool, now: Instant) {
         if focused && !self.was_focused {
             self.next_refresh = now;
+            self.next_full_refresh = now;
         }
         self.was_focused = focused;
+        self.on_screen.focused.store(focused, Ordering::Relaxed);
         if focused && now >= self.next_refresh {
             self.start_refresh(now);
         }
@@ -826,13 +979,20 @@ impl Viewer {
         if self.loading || self.staging_pending || self.refresh_pending {
             return;
         }
-        self.next_refresh = now + Duration::from_secs(1);
+        self.next_refresh = now + REFRESH_INTERVAL;
         let Some(comparison) = self.comparison.clone() else {
             return;
         };
+        let force = now >= self.next_full_refresh;
+        if force {
+            self.next_full_refresh = now + FULL_REFRESH_INTERVAL;
+        }
         let request = RefreshRequest {
             generation: self.generation,
             comparison,
+            advance_to: self.advance_to.clone(),
+            snapshot: self.snapshot.clone(),
+            force,
             target: self.target.clone(),
             selected: self.selected_key(),
             follow: self.follow_file.clone(),
@@ -860,9 +1020,12 @@ impl Viewer {
         }
         self.refresh_pending = false;
         self.follow_file = None;
-        self.next_refresh = Instant::now() + Duration::from_secs(1);
+        self.next_refresh = Instant::now() + REFRESH_INTERVAL;
         let advance_to = self.advance_to.take();
-        if selected != self.selected_key() {
+        // The user moved on while this was read: take the new file list, but
+        // stay on their file.
+        let moved_to = Some(self.selected_key()).filter(|key| *key != selected);
+        if moved_to.is_some() && result.is_err() {
             return;
         }
         let result = match result {
@@ -905,9 +1068,20 @@ impl Viewer {
         self.generation += 1;
         self.latest_generation
             .store(self.generation, Ordering::Relaxed);
-        self.requested.clear();
-        if c.working_tree || changed {
-            self.cache.clear();
+        self.urgent = None;
+        self.cache = self.unchanged_files(&c, &result.snapshot);
+        self.requested = self.cache.keys().copied().collect();
+        self.snapshot = Some(result.snapshot);
+        if let Some(key) = moved_to {
+            if let Some((index, prepared)) = result.selected {
+                self.requested.insert(index);
+                self.cache.entry(index).or_insert(Ok(prepared));
+            }
+            self.selected = key
+                .and_then(|key| find_file(&c, &key))
+                .or_else(|| keys::file_order(&c).first().copied());
+            self.comparison = Some(c);
+            return;
         }
         self.selected = result.selected.as_ref().map(|(index, _)| *index);
         if let Some((index, prepared)) = result.selected {
@@ -935,9 +1109,7 @@ impl Viewer {
             }
         }
         // After staging, step to the next file of the section it left.
-        if let Some(index) =
-            advance_to.and_then(|key| c.files.iter().position(|file| file_key(file) == key))
-        {
+        if let Some(index) = advance_to.and_then(|key| find_exact(&c, &key)) {
             self.selected = Some(index);
             self.pending_scroll = None;
         }
@@ -947,28 +1119,108 @@ impl Viewer {
         self.comparison = Some(c);
     }
 
+    /// Loaded files whose diffs are the same in the comparison `new`, read
+    /// from the repository state `now`, under their index there.
+    fn unchanged_files(
+        &self,
+        new: &Comparison,
+        now: &git::Snapshot,
+    ) -> HashMap<usize, Result<Arc<Prepared>, String>> {
+        let Some(old) = self.comparison.as_deref() else {
+            return HashMap::new();
+        };
+        let before = self.snapshot.as_deref();
+        let same_revisions = !new.working_tree && (&old.old, &old.new) == (&new.old, &new.new);
+        self.cache
+            .iter()
+            .filter(|(_, result)| result.is_ok())
+            .filter_map(|(&index, result)| {
+                let file = old.files.get(index)?;
+                let same = same_revisions
+                    || new.working_tree
+                        && before.is_some_and(|before| before.same_file(now, &file.path));
+                let index = find_exact(new, &file_key(file)).filter(|_| same)?;
+                (new.files[index] == *file).then(|| (index, result.clone()))
+            })
+            .collect()
+    }
+
     fn poll(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             self.accept(event);
         }
-        if let Some(index) = self.selected {
-            if self.requested.insert(index) {
-                if let Some(c) = &self.comparison {
-                    let _ = self.requests.send(Request::File(
-                        self.generation,
-                        index,
-                        c.clone(),
-                        self.load_options(),
-                    ));
+        if let Ok(mut selected) = self.on_screen.selected.lock() {
+            *selected = self.selected_key();
+        }
+        // Until staging has finished the old file list no longer matches the
+        // index, and a file loaded now would show up empty.
+        if self.staging_in_progress() {
+            return;
+        }
+        let Some(index) = self.selected else {
+            return;
+        };
+        if !self.cache.contains_key(&index) {
+            self.load_file(index, false);
+        } else if self.prefetched != Some((self.generation, index)) {
+            self.prefetched = Some((self.generation, index));
+            let order = self.sidebar_order();
+            if let Some(position) = order.iter().position(|&i| i == index) {
+                self.trim_cache(&order, position);
+                let neighbours = [
+                    order.get(position + 1),
+                    position.checked_sub(1).and_then(|i| order.get(i)),
+                    order.get(position + 2),
+                ];
+                for &neighbour in neighbours.into_iter().flatten() {
+                    self.load_file(neighbour, true);
                 }
             }
         }
+    }
+
+    /// Request a file unless it is loaded or on its way.
+    fn load_file(&mut self, index: usize, prefetch: bool) {
+        // A prefetch may still be waiting, so the selected file asks again.
+        let first = self.requested.insert(index);
+        if self.cache.contains_key(&index) || !first && (prefetch || self.urgent == Some(index)) {
+            return;
+        }
+        if !prefetch {
+            self.urgent = Some(index);
+        }
+        if let Some(comparison) = self.comparison.clone() {
+            let _ = self.loads.send(loader::Load {
+                generation: self.generation,
+                index,
+                comparison,
+                options: self.load_options(),
+                prefetch,
+            });
+        }
+    }
+
+    /// Forget the loaded files farthest from the selected one.
+    fn trim_cache(&mut self, order: &[usize], selected: usize) {
+        if self.cache.len() <= MAX_CACHED_FILES {
+            return;
+        }
+        let from = selected.saturating_sub(MAX_CACHED_FILES / 2);
+        let to = (selected + MAX_CACHED_FILES / 2).min(order.len());
+        let near: std::collections::HashSet<usize> = order[from..to].iter().copied().collect();
+        self.cache.retain(|index, _| near.contains(index));
+        self.requested.retain(|index| near.contains(index));
     }
 
     fn accept(&mut self, event: Event) {
         match event {
             Event::Refreshed(generation, selected, result) => {
                 self.accept_refresh(generation, selected, result)
+            }
+            Event::Unchanged(generation) if generation == self.generation => {
+                self.refresh_pending = false;
+                self.refresh_error = None;
+                self.next_refresh = Instant::now() + REFRESH_INTERVAL;
             }
             Event::Staging(generation, file, result) => {
                 self.staging_pending = false;
@@ -1006,6 +1258,8 @@ impl Viewer {
             },
             Event::Comparison(generation, target, result) if generation == self.generation => {
                 self.loading = false;
+                self.reset_view();
+                self.next_refresh = Instant::now() + REFRESH_INTERVAL;
                 self.target = target;
                 match result {
                     Ok(c) => {
@@ -1023,12 +1277,28 @@ impl Viewer {
             }
             Event::File(generation, index, result) if generation == self.generation => {
                 self.cache.insert(index, result);
+                if self.urgent == Some(index) {
+                    self.urgent = None;
+                }
+            }
+            Event::FileSkipped(generation, index) if generation == self.generation => {
+                self.requested.remove(&index);
+                if self.urgent == Some(index) {
+                    self.urgent = None;
+                }
             }
             _ => {}
         }
     }
 }
 
+/// Snapshots do not see changes to Git's configuration or attributes.
+const FULL_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// Loaded files kept around the selected one.
+const MAX_CACHED_FILES: usize = 32;
+
+/// Longer lines are laid out only as far as they are in view.
+const LONG_LINE_CHARS: usize = 4000;
 const CODE_ROW_HEIGHT: f32 = 16.0;
 const SPLIT_COLUMN_GAP: f32 = 12.0;
 const SIDEBAR_DIVIDER_WIDTH: f32 = 10.0;
@@ -1091,7 +1361,6 @@ fn startup_repo(
     ".".into()
 }
 
-#[derive(Resource)]
 struct SettingsStore {
     path: Option<std::path::PathBuf>,
     last_attempted: Settings,
@@ -1139,49 +1408,39 @@ fn main() {
     };
     let store = SettingsStore::load();
     let viewer = Viewer::start(options, store.last_attempted.clone());
-    App::new()
-        .insert_non_send_resource(viewer)
-        .insert_resource(store)
-        .insert_resource(WinitSettings::desktop_app())
-        .add_plugins(
-            DefaultPlugins
-                .set(bevy::log::LogPlugin {
-                    filter: "off".into(),
-                    ..default()
-                })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "Differ".into(),
-                        resolution: (1280, 800).into(),
-                        ..default()
-                    }),
-                    ..default()
-                }),
-        )
-        .add_plugins(EguiPlugin::default())
-        .add_systems(Startup, |mut commands: Commands| {
-            commands.spawn(Camera2d);
-        })
-        .add_systems(Update, track_system_theme)
-        .add_systems(EguiPrimaryContextPass, draw)
-        .run();
+    // Load the syntax definitions while the window opens.
+    thread::spawn(highlight::warm_up);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("differ")
+            .with_inner_size([1280.0, 800.0])
+            .with_icon(egui::IconData::default()),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "Differ",
+        options,
+        Box::new(move |creation| {
+            install_fonts(&creation.egui_ctx);
+            let _ = UI.set(creation.egui_ctx.clone());
+            Ok(Box::new(App { viewer, store }))
+        }),
+    );
+    if let Err(error) = result {
+        eprintln!("Could not open the window: {error}");
+        std::process::exit(1);
+    }
 }
 
-/// Record the OS light/dark preference for `Theme::System`; bevy_egui does
-/// not forward it to egui.
-fn track_system_theme(
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
-    mut changes: bevy::ecs::message::MessageReader<bevy::window::WindowThemeChanged>,
-    mut viewer: NonSendMut<Viewer>,
-) {
-    let light = |theme: bevy::window::WindowTheme| theme == bevy::window::WindowTheme::Light;
-    if let Some(change) = changes.read().last() {
-        viewer.system_light = Some(light(change.theme));
-    } else if viewer.system_light.is_none() {
-        // The window's initial theme is filled in from the OS when it is created.
-        if let Some(theme) = windows.single().ok().and_then(|window| window.window_theme) {
-            viewer.system_light = Some(light(theme));
-        }
+struct App {
+    viewer: Viewer,
+    store: SettingsStore,
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        draw_ui(ctx, &mut self.viewer);
+        self.store.save_changes(&self.viewer.settings);
     }
 }
 
@@ -1379,6 +1638,7 @@ fn open_project(viewer: &mut Viewer, repo: std::path::PathBuf) {
     viewer.history_source = None;
     viewer.history = None;
     viewer.history_limit = 100;
+    viewer.reset_view();
     viewer.reload(None, false);
 }
 
@@ -2249,22 +2509,6 @@ fn sidebar_divider(ctx: &egui::Context) -> egui::Response {
         .inner
 }
 
-fn draw(
-    mut contexts: EguiContexts,
-    mut viewer: NonSendMut<Viewer>,
-    mut store: ResMut<SettingsStore>,
-    mut fonts_ready: Local<bool>,
-) -> Result {
-    let ctx = contexts.ctx_mut()?;
-    if !*fonts_ready {
-        install_fonts(ctx);
-        *fonts_ready = true;
-    }
-    draw_ui(ctx, &mut viewer);
-    store.save_changes(&viewer.settings);
-    Ok(())
-}
-
 /// Lay out the whole window for one frame: toolbar, sidebar, diff pane,
 /// toasts and the shortcuts window. Needs only an egui context, so tests can
 /// render it headlessly; fonts and settings persistence are up to the caller.
@@ -2272,8 +2516,14 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
     viewer.poll();
     let focused = ctx.input(|input| input.raw.focused);
     viewer.schedule_refresh(focused, Instant::now());
-    if focused {
-        ctx.request_repaint_after(Duration::from_millis(250));
+    // Everything else that needs a frame asks for one: input, animations, and
+    // worker threads when they have a result.
+    if focused && !viewer.refresh_pending {
+        ctx.request_repaint_after(
+            viewer
+                .next_refresh
+                .saturating_duration_since(Instant::now()),
+        );
     }
     let copy_path_shortcut = ctx.input(|input| {
         input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::C)
@@ -2292,16 +2542,6 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
     ctx.style_mut(|style| style.spacing.scroll = scrollbar_style(false));
     theme::paint_backdrop(ctx, light);
     let error_color = status_color('D', !light);
-    if viewer.staging_pending
-        || viewer.refresh_pending
-        || viewer.loading
-        || (viewer.comparison.is_none() && viewer.error.is_none())
-        || viewer
-            .selected
-            .is_some_and(|i| !viewer.cache.contains_key(&i))
-    {
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
-    }
     handle_dropped_folder(ctx, viewer);
     if let Some(c) = viewer.comparison.clone() {
         let max_sidebar_width = (ctx.content_rect().width() - 220.0 - SIDEBAR_DIVIDER_WIDTH)
@@ -2422,10 +2662,7 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         if prepared.diff.rows.is_empty() {
             return;
         }
-        prepared.decorate_in_background(&file.path);
-        if prepared.decorations.get().is_none() {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
+        drop(prepared.decorate_in_background(&file.path));
         let split = viewer.settings.split;
         let wrap = viewer.settings.wrap;
         let expanded = if viewer.settings.full {
@@ -3276,49 +3513,50 @@ fn paint_change_overview(
     if rows.is_empty() || rect.height() <= 0.0 {
         return;
     }
-    let painter = ui.painter().with_clip_rect(rect);
+    // Collect the marks per pixel first: a large diff has far more changed
+    // rows than the strip has pixels.
+    const REMOVED: u8 = 1;
+    const ADDED: u8 = 2;
+    let mut pixels = vec![0u8; rect.height().ceil() as usize];
+    let last = pixels.len() - 1;
     for (row_index, row) in rows.iter().enumerate() {
-        let mut removed = false;
-        let mut added = false;
+        let mut marks = 0;
         for line_index in [row.left, row.right].into_iter().flatten() {
             match diff.rows.get(line_index).map(|line| line.kind) {
-                Some(LineKind::Removed) => removed = true,
-                Some(LineKind::Added) => added = true,
+                Some(LineKind::Removed) => marks |= REMOVED,
+                Some(LineKind::Added) => marks |= ADDED,
                 _ => {}
             }
         }
-        if !removed && !added {
-            continue;
+        if marks != 0 {
+            let y = (row_index as f32 + 0.5) / rows.len() as f32 * rect.height();
+            let y = (y as usize).min(last);
+            for pixel in &mut pixels[y.saturating_sub(1)..=(y + 1).min(last)] {
+                *pixel |= marks;
+            }
         }
-        let y = rect.top() + ((row_index as f32 + 0.5) / rows.len() as f32) * rect.height();
-        let mark_height = 3.0_f32.min(rect.height());
-        if removed && added {
-            let half = rect.width() / 2.0;
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(rect.left(), y - mark_height / 2.0),
-                    egui::vec2(half, mark_height),
-                ),
-                0.0,
-                status_color('D', ui.visuals().dark_mode),
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + half, y - mark_height / 2.0),
-                    egui::vec2(rect.width() - half, mark_height),
-                ),
-                0.0,
-                status_color('A', ui.visuals().dark_mode),
-            );
-        } else {
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(rect.left(), y - mark_height / 2.0),
-                    egui::vec2(rect.width(), mark_height),
-                ),
-                0.0,
-                status_color(if removed { 'D' } else { 'A' }, ui.visuals().dark_mode),
-            );
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let dark = ui.visuals().dark_mode;
+    let half = rect.center().x;
+    let mut top = 0;
+    for run in pixels.chunk_by(|a, b| a == b) {
+        let bottom = top + run.len();
+        let y = rect.top() + top as f32..=rect.top() + bottom as f32;
+        top = bottom;
+        let both = run[0] == REMOVED | ADDED;
+        for (mark, status, x) in [
+            (REMOVED, 'D', rect.left()..=half),
+            (ADDED, 'A', half..=rect.right()),
+        ] {
+            if run[0] & mark != 0 {
+                let x = if both { x } else { rect.left()..=rect.right() };
+                painter.rect_filled(
+                    egui::Rect::from_x_y_ranges(x, y.clone()),
+                    0.0,
+                    status_color(status, dark),
+                );
+            }
         }
     }
 }
@@ -3565,15 +3803,26 @@ fn cell(
             }),
     );
     text_ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
-    let decorations = prepared.decorations.get();
-    let syntax = decorations
-        .and_then(|d| d.syntax.get(index))
-        .map_or(&[][..], Vec::as_slice);
-    let emphasis = decorations
-        .and_then(|d| d.emphasis.get(&index))
-        .map_or(&[][..], Vec::as_slice);
+    let mut text_ui = text_ui;
+    let mut text = row.text.as_str();
+    let mut syntax = prepared.line_syntax(index);
+    let mut emphasis = prepared.emphasis.get(&index).map_or(&[][..], Vec::as_slice);
+    if wrap.is_none() && prepared.line_widths[index] > LONG_LINE_CHARS {
+        // Minified files: lay out only the part in view. The window moves in
+        // steps, so scrolling mostly reuses the previous layout.
+        const STEP: usize = 256;
+        let clip = text_ui.clip_rect();
+        let hidden = (clip.left() - text_ui.max_rect().left()).max(0.0);
+        let first = (hidden / glyph) as usize / STEP * STEP;
+        let count = ((clip.width().max(0.0) / glyph) as usize / STEP + 2) * STEP;
+        let (range, column) = view::columns(text, first, count);
+        text = &text[range];
+        // Lines this long have neither syntax colours nor emphasis.
+        (syntax, emphasis) = (&[], &[]);
+        text_ui.add_space(column as f32 * glyph);
+    }
     let job = code_job(
-        &row.text,
+        text,
         syntax,
         emphasis,
         font,
@@ -3788,6 +4037,54 @@ mod selection_tests {
     }
 
     #[test]
+    fn watching_ends_with_the_next_request_or_without_focus() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let snapshot = Arc::new(git::snapshot(repo, false).unwrap());
+        let request = || RefreshRequest {
+            generation: 3,
+            comparison: Arc::new(Comparison {
+                repo: repo.into(),
+                old: "HEAD".into(),
+                new: "HEAD".into(),
+                label: "test".into(),
+                working_tree: false,
+                files: Vec::new(),
+            }),
+            advance_to: None,
+            snapshot: Some(snapshot.clone()),
+            force: false,
+            target: git::Target::Commit("HEAD".into()),
+            selected: None,
+            follow: None,
+            source: None,
+            limit: 1,
+            refs: Some(snapshot.refs.clone()),
+            load: git::LoadOptions::default(),
+        };
+        let latest = AtomicU64::new(3);
+        let state = Watch::default();
+        state.focused.store(true, Ordering::Relaxed);
+        let (events_tx, events_rx) = mpsc::channel();
+        let events = Events(events_tx);
+
+        // A click is handled at once instead of after the interval.
+        let (requests_tx, requests_rx) = mpsc::channel();
+        requests_tx.send(Request::Refresh(request())).unwrap();
+        let next = watch(request(), &state, &latest, &requests_rx, &events);
+        assert!(matches!(next, Some(Request::Refresh(_))));
+        assert!(matches!(events_rx.try_recv(), Ok(Event::Unchanged(3))));
+
+        state.focused.store(false, Ordering::Relaxed);
+        assert!(watch(request(), &state, &latest, &requests_rx, &events).is_none());
+        assert!(matches!(events_rx.try_recv(), Ok(Event::Unchanged(3))));
+
+        // The window is gone.
+        drop(requests_tx);
+        assert!(watch(request(), &state, &latest, &requests_rx, &events).is_none());
+        assert!(events_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn staging_is_single_flight_and_stale_completion_does_not_reload() {
         let mut viewer = Viewer::start(
             cli::Options {
@@ -3814,6 +4111,9 @@ mod selection_tests {
             working_tree: true,
             files: vec![file.clone()],
         }));
+        viewer.toggle_staging(&[0]);
+        assert!(!viewer.staging_pending, "the shown files may be outdated");
+        viewer.loading = false;
         viewer.toggle_staging(&[0]);
         viewer.toggle_staging(&[0]);
         assert!(viewer.staging_pending);
@@ -3886,6 +4186,10 @@ mod refresh_tests {
     use super::*;
     use std::{fs, path::PathBuf, process::Command};
 
+    fn refresh(request: &RefreshRequest) -> Result<RefreshResult, String> {
+        refresh_if_changed(request).map(|result| result.expect("something changed"))
+    }
+
     struct Repo(PathBuf);
     impl Repo {
         fn new() -> Self {
@@ -3933,6 +4237,9 @@ mod refresh_tests {
                 source: None,
                 limit: 100,
                 refs: None,
+                advance_to: None,
+                snapshot: None,
+                force: false,
                 load: git::LoadOptions::default(),
             }
         }
@@ -4743,11 +5050,10 @@ mod presentation_tests {
     fn decorations_combine_word_diff_and_syntax() {
         let prepared = gapped();
         prepared.decorate(std::path::Path::new("lib.rs"));
-        let decorations = prepared.decorations.get().unwrap();
         let old = std::ops::Range { start: 16, end: 17 };
-        assert_eq!(decorations.emphasis.get(&61), Some(&vec![old.clone()]));
-        assert_eq!(decorations.emphasis.get(&62), Some(&vec![old, 18..23]));
-        assert!(decorations.syntax[62].len() > 2);
+        assert_eq!(prepared.emphasis.get(&61), Some(&vec![old.clone()]));
+        assert_eq!(prepared.emphasis.get(&62), Some(&vec![old, 18..23]));
+        assert!(prepared.line_syntax(62).len() > 2);
         assert_eq!(
             view::function_context(&prepared.diff.rows, &prepared.functions, 58),
             Some("fn context() {")

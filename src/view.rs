@@ -273,6 +273,24 @@ pub fn display_width(text: &str) -> usize {
     text.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
 }
 
+/// The bytes of `text` that show in `count` columns from column `first` on
+/// (see [`display_width`]), and the column they start at.
+pub fn columns(text: &str, first: usize, count: usize) -> (Range<usize>, usize) {
+    let (mut column, mut start) = (0, None);
+    for (byte, c) in text.char_indices() {
+        if start.is_none() && column >= first {
+            start = Some((byte, column));
+        }
+        if column >= first + count {
+            let (from, at) = start.unwrap_or((byte, column));
+            return (from..byte, at);
+        }
+        column += if c == '\t' { 4 } else { 1 };
+    }
+    let (from, at) = start.unwrap_or((text.len(), column));
+    (from..text.len(), at)
+}
+
 /// Number of visual lines a row of `width` characters needs when wrapped.
 pub fn visual_lines(width: usize, chars_per_line: usize) -> usize {
     width.div_ceil(chars_per_line.max(1)).max(1)
@@ -450,6 +468,16 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn columns_cut_long_lines_at_tabs_and_wide_characters() {
+        assert_eq!(columns("abcdef", 2, 3), (2..5, 2));
+        assert_eq!(columns("abc", 0, 10), (0..3, 0));
+        assert_eq!(columns("abc", 9, 10), (3..3, 3));
+        // The tab spans columns 1 to 4, so the next character is column 5.
+        assert_eq!(columns("a\tbé c", 3, 2), (2..2, 5));
+        assert_eq!(columns("a\tbé c", 5, 2), (2..5, 5));
     }
 
     #[test]
