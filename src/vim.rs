@@ -5,6 +5,7 @@ use crate::{
     FileKey, HunkAction, Viewer, adjust_code_zoom, current_scroll_key,
     cursor::{Motion, Place, Sideways},
     keys, set_code_zoom, sidebar, theme,
+    visual::{self, Kind, Step},
 };
 use eframe::egui::{self, Key, Modifiers};
 use std::time::Duration;
@@ -281,7 +282,17 @@ pub fn handle_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
     let mut kept = Vec::with_capacity(events.len());
     while !events.is_empty() {
         let Some((press, length)) = read_press(&events) else {
-            kept.push(events.remove(0));
+            let event = events.remove(0);
+            let copy = matches!(event, egui::Event::Copy);
+            if copy && viewer.visual.is_some() && !viewer.show_shortcuts {
+                // The system's copy shortcut copies the selection, too.
+                viewer.vim.cancel();
+                viewer.visual_key = Some(visual::Key::Copy);
+                viewer.vim.later = std::mem::take(&mut events);
+                ctx.request_repaint();
+            } else {
+                kept.push(event);
+            }
             continue;
         };
         // A button reached with Tab keeps the keys that work on it.
@@ -309,7 +320,11 @@ pub fn handle_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
             // The filter was just focused: what follows is typed into it.
             break;
         }
-        if viewer.hunk_key.is_some() || viewer.unfold || viewer.copy_lines > 0 {
+        if viewer.hunk_key.is_some()
+            || viewer.visual_key.is_some()
+            || viewer.unfold
+            || viewer.copy_lines > 0
+        {
             // These act where the cursor is now, before any further key.
             viewer.vim.later = std::mem::take(&mut events);
             ctx.request_repaint();
@@ -331,9 +346,18 @@ fn handle_press(ctx: &egui::Context, viewer: &mut Viewer, press: Press) -> bool 
     if viewer.show_shortcuts {
         return help_press(viewer, press, escape);
     }
+    if press.repeat && (escape || press.token == Some(Token::Key(Key::Y)) && !press.ctrl) {
+        // Held a little too long: copying again would replace what was copied,
+        // and leaving again would drop the filter as well.
+        return true;
+    }
     if escape {
         if viewer.vim.pending() {
             viewer.vim.cancel();
+            return true;
+        }
+        if viewer.visual.is_some() {
+            viewer.visual_key = Some(visual::Key::Leave);
             return true;
         }
         // Drop a filter that was kept with Enter.
@@ -366,7 +390,9 @@ fn handle_press(ctx: &egui::Context, viewer: &mut Viewer, press: Press) -> bool 
         (Some(Token::Key(Key::W)), true) if !press.shift && !press.alt => Some(Prefix::Window),
         (Some(Token::Key(Key::G)), false) if plain && !press.shift => Some(Prefix::G),
         (Some(Token::Key(Key::Z)), false) if plain && !press.shift => Some(Prefix::Z),
-        (Some(Token::Key(Key::Y)), false) if plain && !press.shift => Some(Prefix::Yank),
+        (Some(Token::Key(Key::Y)), false) if plain && !press.shift && viewer.visual.is_none() => {
+            Some(Prefix::Yank)
+        }
         (Some(Token::Symbol(']')), false) => Some(Prefix::Next),
         (Some(Token::Symbol('[')), false) => Some(Prefix::Previous),
         _ => None,
@@ -508,6 +534,9 @@ fn command(ctx: &egui::Context, viewer: &mut Viewer, count: Option<u32>, press: 
     let plain = !press.ctrl && !press.alt;
     let times = i64::from(count.unwrap_or(1));
     let shift = press.shift;
+    if viewer.visual.is_some() && visual_command(ctx, viewer, count, press) {
+        return true;
+    }
     match token {
         Token::Symbol('?') | Token::Key(Key::F1) if plain => viewer.show_shortcuts = true,
         _ if viewer.comparison.is_none() => return false,
@@ -577,6 +606,15 @@ fn command(ctx: &egui::Context, viewer: &mut Viewer, count: Option<u32>, press: 
             }
         }
 
+        // Select text. From the file list, in the diff shown.
+        Token::Key(Key::V) if plain => {
+            if !press.repeat {
+                focus(ctx, viewer, Pane::Diff);
+                let kind = if shift { Kind::Lines } else { Kind::Chars };
+                viewer.visual_key = Some(visual::Key::Toggle(kind));
+            }
+        }
+
         // The focused pane.
         Token::Key(Key::J) if plain => viewer.motions.push(Motion::Lines(times)),
         Token::Key(Key::K) if plain => viewer.motions.push(Motion::Lines(-times)),
@@ -608,6 +646,65 @@ fn command(ctx: &egui::Context, viewer: &mut Viewer, count: Option<u32>, press: 
         }
         Token::Symbol('0' | '^') if plain && diff => viewer.sideways = Some(Sideways::Start),
         Token::Symbol('$') if plain && diff => viewer.sideways = Some(Sideways::End),
+        _ => return false,
+    }
+    true
+}
+
+/// Act on a key that means something else while text is selected. Returns
+/// whether it did; the others move the cursor as usual.
+fn visual_command(
+    ctx: &egui::Context,
+    viewer: &mut Viewer,
+    count: Option<u32>,
+    press: Press,
+) -> bool {
+    let Some(token) = press.token.filter(|_| !press.ctrl && !press.alt) else {
+        return false;
+    };
+    let chars = viewer
+        .visual
+        .as_ref()
+        .is_some_and(|visual| visual.kind == Kind::Chars);
+    let times = i64::from(count.unwrap_or(1));
+    let step = |viewer: &mut Viewer, step| {
+        // Whole lines have no use for a column: `h` and `l` scroll instead.
+        if chars {
+            viewer.motions.push(Motion::Text(step));
+        }
+        chars
+    };
+    match token {
+        Token::Key(Key::Y) => viewer.visual_key = Some(visual::Key::Copy),
+        Token::Key(Key::O) => viewer.visual_key = Some(visual::Key::Swap),
+        Token::Key(Key::ArrowDown) => viewer.motions.push(Motion::Lines(times)),
+        Token::Key(Key::ArrowUp) => viewer.motions.push(Motion::Lines(-times)),
+        Token::Key(Key::ArrowLeft) | Token::Key(Key::H) => {
+            if !step(viewer, Step::Columns(-times)) {
+                scroll_sideways(viewer, -times);
+            }
+        }
+        Token::Key(Key::ArrowRight) | Token::Key(Key::L) => {
+            if !step(viewer, Step::Columns(times)) {
+                scroll_sideways(viewer, times);
+            }
+        }
+        Token::Key(Key::W) => _ = step(viewer, Step::Words(times)),
+        Token::Key(Key::B) => _ = step(viewer, Step::Words(-times)),
+        Token::Key(Key::E) => _ = step(viewer, Step::WordEnds(count.unwrap_or(1))),
+        Token::Symbol('0') => return step(viewer, Step::LineStart),
+        Token::Symbol('^') => return step(viewer, Step::FirstText),
+        Token::Symbol('$') => return step(viewer, Step::LineEnd),
+        Token::Key(Key::S | Key::X) => {
+            // Staging acts on whole changes or files, not on what is selected.
+            viewer
+                .toasts
+                .info("A selection can only be copied. Press Esc, then stage");
+        }
+        // These would change the file, or act on something else.
+        Token::Key(Key::Tab) => ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None)),
+        Token::Key(Key::Space | Key::C) => {}
+        Token::Key(Key::J | Key::K) if press.shift => {}
         _ => return false,
     }
     true
@@ -677,11 +774,21 @@ fn stage_file(ctx: &egui::Context, viewer: &mut Viewer) {
     }
 }
 
-/// Show the keys typed so far of an unfinished command, with what can follow.
+/// Show the keys typed so far of an unfinished command, with what can follow,
+/// or that text is being selected.
 pub fn pending_keys(ctx: &egui::Context, viewer: &Viewer, left: f32) {
-    if !viewer.vim.pending() {
-        return;
-    }
+    let (typed, hint) = match &viewer.visual {
+        _ if viewer.show_shortcuts => return,
+        _ if viewer.vim.pending() => (viewer.vim.typed(), viewer.vim.hint()),
+        Some(visual) => (
+            match visual.kind {
+                Kind::Chars => "VISUAL".to_owned(),
+                Kind::Lines => "VISUAL LINE".to_owned(),
+            },
+            "y copy · o other end · Esc",
+        ),
+        None => return,
+    };
     egui::Area::new(egui::Id::new("pending_keys"))
         .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(left, -24.0))
         .order(egui::Order::Foreground)
@@ -693,9 +800,8 @@ pub fn pending_keys(ctx: &egui::Context, viewer: &Viewer, left: f32) {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     ui.horizontal(|ui| {
                         let accent = theme::palette(ui.visuals().dark_mode).accent;
-                        let typed = egui::RichText::new(viewer.vim.typed());
+                        let typed = egui::RichText::new(typed);
                         ui.label(typed.monospace().strong().color(accent));
-                        let hint = viewer.vim.hint();
                         if !hint.is_empty() {
                             ui.weak(hint);
                         }
@@ -769,6 +875,16 @@ const SHORTCUTS: [&[Section]; 2] = [
                 ("Enter or zo", "Show the folded lines"),
                 ("zR / zM", "Full file / changes only"),
                 ("yy / 3yy", "Copy the line / three lines"),
+            ],
+        ),
+        (
+            "Select text",
+            &[
+                ("v / V", "Select characters / lines"),
+                ("w / b / e", "Next / previous word, word end"),
+                ("o", "Go to the other end"),
+                ("y or Ctrl+C", "Copy the selection"),
+                ("Esc", "Stop selecting"),
             ],
         ),
         (

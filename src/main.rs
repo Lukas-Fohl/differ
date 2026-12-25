@@ -9,6 +9,7 @@ mod toast;
 #[cfg(test)]
 mod ui_tests;
 mod vim;
+mod visual;
 mod wave;
 
 use cursor::Sideways;
@@ -142,10 +143,15 @@ impl Prepared {
     }
 }
 
+/// Old and new number of a line, and a hash of its text.
+type LineEnd = (Option<usize>, Option<usize>, u64);
+
 /// Changes-mode layouts with some collapsed lines revealed, for one file.
 struct Expansion {
     prepared: std::sync::Weak<Prepared>,
     revealed: Vec<std::ops::Range<usize>>,
+    /// First and last line of each, to find them again in a new diff.
+    ends: Vec<[LineEnd; 2]>,
     /// Inline and side-by-side layouts.
     layouts: [Arc<Vec<view::DisplayRow>>; 2],
 }
@@ -435,6 +441,16 @@ struct Viewer {
     unfold: bool,
     /// Copy this many lines from the cursor on (`yy`), or none for 0.
     copy_lines: usize,
+    /// Text being selected with `v` or `V`, and the key pressed to change that.
+    visual: Option<visual::Visual>,
+    visual_key: Option<visual::Key>,
+    /// Character last clicked or left visual mode on.
+    column: Option<visual::Mark>,
+    /// The file and row last clicked. The cursor stays on it although the edge
+    /// of the view may cut it off.
+    clicked: Option<(egui::Id, usize)>,
+    /// Scroll the code sideways to here in the next frame.
+    scroll_to_column: Option<f32>,
     /// The user selected another file while the last staging was running.
     moved_on: bool,
     /// How far to scroll the shortcut list this frame.
@@ -510,6 +526,7 @@ impl Viewer {
         let entry = self.expansions.entry(file).or_insert_with(|| Expansion {
             prepared: current.clone(),
             revealed: Vec::new(),
+            ends: Vec::new(),
             layouts: [Arc::default(), Arc::default()],
         });
         if !entry.prepared.ptr_eq(&current) {
@@ -517,6 +534,16 @@ impl Viewer {
             entry.revealed.clear();
         }
         view::reveal(&mut entry.revealed, lines);
+        let rows = &prepared.diff.rows;
+        let end = |line: usize| {
+            let shown = &rows[line.min(rows.len() - 1)];
+            (shown.old, shown.new, cursor::text_hash(rows, line))
+        };
+        entry.ends = entry
+            .revealed
+            .iter()
+            .map(|lines| [end(lines.start), end(lines.end.saturating_sub(1))])
+            .collect();
         entry.layouts = [false, true].map(|split| {
             Arc::new(view::display_rows_revealed(
                 &prepared.diff.rows,
@@ -525,6 +552,86 @@ impl Viewer {
                 &entry.revealed,
             ))
         });
+    }
+
+    /// Keep lines revealed when the file was read again.
+    fn carry_revealed(&mut self, file: egui::Id, prepared: &Arc<Prepared>) {
+        let Some(entry) = self.expansions.get(&file) else {
+            return;
+        };
+        if entry.prepared.ptr_eq(&Arc::downgrade(prepared)) {
+            return;
+        }
+        let rows = &prepared.diff.rows;
+        let mut carried = Vec::new();
+        for ends in &entry.ends {
+            // An edit leaves the old line numbers alone, staging the new ones.
+            let find = |old: bool| {
+                let number = |end: &LineEnd| if old { end.0 } else { end.1 };
+                let (first, last) = (number(&ends[0])?, number(&ends[1])?);
+                let at = |line: &git::DiffLine| if old { line.old } else { line.new };
+                let start = rows.iter().position(|line| at(line) >= Some(first))?;
+                let end = rows
+                    .iter()
+                    .rposition(|line| at(line).is_some_and(|n| n <= last))?;
+                let same = usize::from(cursor::text_hash(rows, start) == ends[0].2)
+                    + usize::from(cursor::text_hash(rows, end) == ends[1].2);
+                (same > 0 && start <= end).then_some((same, start..end + 1))
+            };
+            let found = match (find(true), find(false)) {
+                (Some(old), Some(new)) if new.0 > old.0 => Some(new),
+                (old, new) => old.or(new),
+            };
+            carried.extend(found.map(|(_, lines)| lines));
+        }
+        self.expansions.remove(&file);
+        for lines in carried {
+            self.reveal_lines(file, prepared, lines);
+        }
+    }
+
+    /// Find the ends of a selection again when the file was read again. Lines
+    /// that would now be folded are revealed, as a fold is selected whole.
+    fn follow_selection(&mut self, file: egui::Id, staged: bool, prepared: &Arc<Prepared>) {
+        if let Some(mark) = self.column.as_mut().filter(|mark| mark.file == file) {
+            mark.line.follow(prepared, staged);
+        }
+        let Some(visual) = &mut self.visual else {
+            return;
+        };
+        if visual.anchor.diff.ptr_eq(&Arc::downgrade(prepared)) {
+            return;
+        }
+        let rows = &prepared.diff.rows;
+        let numbered = |line: &git::DiffLine| (if staged { line.old } else { line.new }).is_some();
+        if visual.anchor.number.is_some() && !rows.iter().any(numbered) {
+            // The file was deleted or emptied: the text is gone.
+            self.visual = None;
+            return;
+        }
+        visual.anchor.follow(prepared, staged);
+        let anchor = Some(visual.anchor.line).filter(|_| !visual.on_fold.0);
+        let head = self
+            .cursors
+            .get(&file)
+            .filter(|_| !visual.on_fold.1)
+            .map(|cursor| {
+                if cursor.diff.ptr_eq(&Arc::downgrade(prepared)) {
+                    cursor.line
+                } else {
+                    cursor::find_again(&prepared.diff.rows, cursor, staged)
+                }
+            });
+        if self.settings.full {
+            return;
+        }
+        for line in anchor.into_iter().chain(head) {
+            let shown = self.expanded_layout(file, prepared, false);
+            let rows = shown.as_deref().unwrap_or(&prepared.layouts[0]);
+            if !rows.iter().any(|row| row.left == Some(line)) {
+                self.reveal_lines(file, prepared, line..line + 1);
+            }
+        }
     }
 
     /// The Changes-mode layout including revealed lines, if any.
@@ -688,6 +795,11 @@ impl Viewer {
             sideways: None,
             unfold: false,
             copy_lines: 0,
+            visual: None,
+            visual_key: None,
+            column: None,
+            clicked: None,
+            scroll_to_column: None,
             help_scroll: 0.0,
             cursors: HashMap::new(),
             staged_from: None,
@@ -1009,6 +1121,18 @@ impl Viewer {
             }
         }
         false
+    }
+
+    /// Stop selecting text when its file or the diff pane was left.
+    fn check_visual(&mut self) {
+        let shown = self
+            .comparison
+            .as_ref()
+            .zip(self.selected)
+            .map(|(c, index)| file_id(c, index));
+        if self.vim.pane != Pane::Diff || self.visual.as_ref().map(|visual| visual.file) != shown {
+            self.visual = None;
+        }
     }
 
     /// The row the cursor of a file is on now, if it has one. When the rows
@@ -2612,6 +2736,7 @@ fn sidebar_divider(ctx: &egui::Context) -> egui::Response {
 /// render it headlessly; fonts and settings persistence are up to the caller.
 fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
     viewer.poll();
+    viewer.check_visual();
     let focused = ctx.input(|input| input.raw.focused);
     viewer.schedule_refresh(focused, Instant::now());
     // Everything else that needs a frame asks for one: input, animations, and
@@ -2724,6 +2849,7 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         viewer.vim.pane = Pane::Files;
     }
     let diff_focused = viewer.vim.pane == Pane::Diff;
+    viewer.check_visual();
     let frame = sheet_frame(
         ctx,
         diff_focused,
@@ -2765,6 +2891,7 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         let prepared = match result {
             Ok(p) => p,
             Err(error) => {
+                viewer.visual = None;
                 ui.colored_label(error_color, error);
                 return;
             }
@@ -2773,8 +2900,11 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             ui.label(summary);
         }
         if prepared.diff.rows.is_empty() {
+            viewer.visual = None;
             return;
         }
+        viewer.carry_revealed(file_id(&c, index), &prepared);
+        viewer.follow_selection(file_id(&c, index), file.staged, &prepared);
         drop(prepared.decorate_in_background(&file.path));
         let split = viewer.settings.split;
         let wrap = viewer.settings.wrap;
@@ -2867,6 +2997,11 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             }
             .max(0.0)
         });
+        let sideways = viewer
+            .scroll_to_column
+            .take()
+            .filter(|_| !wrap)
+            .or(sideways);
         let horizontal_offset = if split {
             let (old_heading, new_heading) = labels::column_labels(&viewer.target, &c, file);
             ui.horizontal(|ui| {
@@ -2983,12 +3118,185 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             }
             viewer.staged_from = None;
         }
+        let cell_gutter = gutter_width(width, !split, glyph, digits);
+        let anchor_at =
+            |line: usize| cursor::Cursor::new(&prepared, line, file.staged, layout, 0.0);
+        // The cursor moved within its line, which may be taller than the view.
+        let mut in_line = false;
         for motion in std::mem::take(&mut viewer.motions) {
-            view.apply(motion, &mut row, &mut offset);
+            if let cursor::Motion::Text(step) = motion {
+                if let (Some(visual), Some(row)) = (&mut viewer.visual, &mut row) {
+                    let text = visual::Text {
+                        view: &view,
+                        side: split.then_some(visual.right),
+                    };
+                    (*row, visual.column) = text.step((*row, visual.column), step);
+                    offset = view.reveal(*row, offset);
+                    in_line = true;
+                }
+            } else {
+                view.apply(motion, &mut row, &mut offset);
+            }
             moved = true;
+        }
+        if let Some(key) = viewer.visual_key.take()
+            && let Some(row) = &mut row
+        {
+            match (key, &mut viewer.visual) {
+                (visual::Key::Toggle(kind), None) => {
+                    let shown = rows[*row];
+                    let known = viewer.column.as_ref().filter(|mark| {
+                        let line = Some(mark.line.line);
+                        mark.file == scroll_key.0 && (shown.left == line || shown.right == line)
+                    });
+                    // The new code, unless the line was only removed or the
+                    // old one was clicked.
+                    let right = match (shown.left, shown.right) {
+                        (Some(line), _) if !split => {
+                            prepared.diff.rows[line].kind != LineKind::Removed
+                        }
+                        (Some(_), None) => false,
+                        (None, Some(_)) => true,
+                        _ => known.is_none_or(|mark| mark.right),
+                    };
+                    let text = visual::Text {
+                        view: &view,
+                        side: split.then_some(right),
+                    };
+                    let column = known
+                        .filter(|mark| !split || mark.right == right)
+                        .map_or_else(|| text.first_column(*row), |mark| mark.column);
+                    viewer.visual = Some(visual::Visual {
+                        file: scroll_key.0,
+                        kind,
+                        right,
+                        anchor: anchor_at(text.line(*row).unwrap_or(view.line_of(*row))),
+                        anchor_column: column,
+                        column,
+                        on_fold: (false, false),
+                    });
+                    // The line may have been clicked at the edge of the view.
+                    offset = view.reveal(*row, offset);
+                    in_line = true;
+                    // One selection at a time.
+                    let ctx = ui.ctx();
+                    ctx.plugin::<egui::text_selection::LabelSelectionState>()
+                        .lock()
+                        .clear_selection();
+                    moved = true;
+                }
+                (visual::Key::Toggle(kind), Some(visual)) if visual.kind != kind => {
+                    visual.kind = kind;
+                }
+                (visual::Key::Swap, Some(visual)) => {
+                    let text = visual::Text {
+                        view: &view,
+                        side: split.then_some(visual.right),
+                    };
+                    let old = (*row, text.column(*row, visual.column));
+                    *row = view.row_of(visual.anchor.line);
+                    visual.column = visual.anchor_column;
+                    visual.anchor = anchor_at(text.line(old.0).unwrap_or(view.line_of(old.0)));
+                    visual.anchor_column = old.1;
+                    offset = view.reveal(*row, offset);
+                    in_line = true;
+                    moved = true;
+                }
+                (_, Some(visual)) => {
+                    let text = visual::Text {
+                        view: &view,
+                        side: split.then_some(visual.right),
+                    };
+                    let mut column = text.column(*row, visual.column);
+                    if key == visual::Key::Copy {
+                        let anchor = (view.row_of(visual.anchor.line), visual.anchor_column);
+                        let selection = text.select(visual.kind, anchor, (*row, visual.column));
+                        let (copied, lines) = selection.text(&prepared.diff.rows);
+                        viewer.toasts.info(match (visual.kind, lines) {
+                            (visual::Kind::Chars, 1) => "Copied selection".to_owned(),
+                            (visual::Kind::Lines, 1) => "Copied line".to_owned(),
+                            (_, 0) => "Nothing to copy here".to_owned(),
+                            (_, lines) => format!("Copied {lines} lines"),
+                        });
+                        if lines > 0 {
+                            ui.ctx().copy_text(copied);
+                        }
+                        // As in Vim, the cursor goes to where the text starts.
+                        if (anchor.0, anchor.1) < (*row, column) {
+                            (*row, column) = anchor;
+                            offset = view.reveal(*row, offset);
+                            moved = true;
+                        }
+                    }
+                    let line = text.line(*row).unwrap_or(view.line_of(*row));
+                    viewer.column = Some(visual::Mark {
+                        file: scroll_key.0,
+                        line: anchor_at(line),
+                        column,
+                        right: visual.right,
+                    });
+                    viewer.visual = None;
+                }
+                (_, None) => {}
+            }
+            ui.ctx().request_repaint();
+        }
+        let selection = viewer.visual.as_mut().zip(row).map(|(visual, row)| {
+            let text = visual::Text {
+                view: &view,
+                side: split.then_some(visual.right),
+            };
+            let anchor = (view.row_of(visual.anchor.line), visual.anchor_column);
+            visual.on_fold = (rows[anchor.0].gap.is_some(), rows[row].gap.is_some());
+            text.select(visual.kind, anchor, (row, visual.column))
+        });
+        if let (Some(row), Some((line, column))) = (row, selection.and_then(|s| s.head))
+            && wrap
+            && in_line
+        {
+            // Bring the cursor's part of a line taller than the view into it.
+            let text = &prepared.diff.rows[line].text;
+            let before = view::display_width(&text[..visual::byte_at(text, column)]);
+            let top = view.top(row) + (before / chars_per_line.max(1)) as f32 * row_height;
+            let lowest = top + row_height - view.viewport;
+            offset = view.clamp_offset(offset.clamp(lowest.min(top), top));
+        }
+        if let Some(visual::Selection {
+            kind: visual::Kind::Chars,
+            head: Some((line, column)),
+            ..
+        }) = selection.filter(|_| moved && !wrap)
+        {
+            // Keep the cursor in view sideways, with some columns around it.
+            let text = &prepared.diff.rows[line].text;
+            let left = view::display_width(&text[..visual::byte_at(text, column)]) as f32 * glyph;
+            let (left, seen) = if split {
+                (left, width - cell_gutter)
+            } else {
+                (left + cell_gutter, viewport_width)
+            };
+            let around = (5.0 * glyph).min(seen / 4.0);
+            let now = if split {
+                horizontal_offset
+            } else {
+                sideways.unwrap_or(viewer.code_scroll_x)
+            };
+            let target = if left + glyph + around > now + seen {
+                left + glyph + around - seen
+            } else if left - around - if split { 0.0 } else { cell_gutter } < now {
+                left - around - if split { 0.0 } else { cell_gutter }
+            } else {
+                now
+            }
+            .max(0.0);
+            if (target - now).abs() > 0.5 {
+                viewer.scroll_to_column = Some(target);
+                ui.ctx().request_repaint();
+            }
         }
         if moved {
             restore_offset = Some(offset);
+            viewer.clicked = None;
         }
         let mut unfolded = None;
         if std::mem::take(&mut viewer.unfold)
@@ -3059,7 +3367,12 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             current: row
                 .filter(|_| !diff_focused)
                 .and_then(|row| keys::block_start_of(rows, &prepared.diff, row)),
-            cursor: row.map(|row| (row, diff_focused)),
+            // The character under the cursor stands out by itself.
+            cursor: row.map(|row| {
+                let chars = selection.is_some_and(|s| s.kind == visual::Kind::Chars);
+                (row, diff_focused && !chars)
+            }),
+            selection,
             clicked: std::cell::Cell::new(None),
         };
         let scroll = scroll
@@ -3181,27 +3494,75 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             });
         if let Some(pointer) = pressed {
             viewer.vim.pane = Pane::Diff;
-            row = Some(view.at(pointer.y - output.inner_rect.top() + shown));
+            viewer.visual = None;
+            let y = pointer.y - output.inner_rect.top() + shown;
+            let clicked = view.at(y);
+            row = Some(clicked);
+            // Remember the character for `v`.
+            let mut x = pointer.x - output.inner_rect.left();
+            let second = width + SPLIT_COLUMN_GAP;
+            let right = !split || x >= second;
+            if split {
+                x = if right { x - second } else { x } + horizontal_offset;
+            } else {
+                x += output.state.offset.x;
+            }
+            let mut x = (x - cell_gutter).max(0.0);
+            if wrap {
+                let above = ((y - view.top(clicked)) / row_height).max(0.0) as usize;
+                x = x.min((chars_per_line as f32 - 0.5) * glyph)
+                    + (above * chars_per_line) as f32 * glyph;
+            }
+            let line = view.line_of(clicked);
+            let pointed = rows[clicked].right.filter(|_| split && right);
+            let text = &prepared.diff.rows[pointed.unwrap_or(line)].text;
+            // Some characters, such as emoji, are not as wide as the others.
+            let cells = wrap || text.len() > LONG_LINE_CHARS;
+            let column = ui.fonts_mut(|fonts| {
+                visual::char_at(text, x, |c| {
+                    if cells || c.is_ascii() {
+                        glyph
+                    } else {
+                        fonts.glyph_width(&font, c)
+                    }
+                })
+            });
+            viewer.clicked = Some((scroll_key.0, clicked));
+            viewer.column = Some(visual::Mark {
+                file: scroll_key.0,
+                line: anchor_at(pointed.unwrap_or(line)),
+                column,
+                right,
+            });
             ui.ctx().request_repaint();
         }
         if let Some(row) = row {
             // Scrolling with the mouse takes the cursor along.
             let scrolled = (shown - offset).abs() > 0.5 && pressed.is_none();
-            let kept = view.keep_in_view(row, shown, scrolled);
+            let clicked = viewer.clicked == Some((scroll_key.0, row));
+            let kept = if clicked && view.touches(row, shown) {
+                row
+            } else {
+                view.keep_in_view(row, shown, scrolled)
+            };
             if kept != row {
                 ui.ctx().request_repaint();
             }
-            let line = view.line_of(kept);
+            // While selecting side by side, follow the line of that side.
+            let line = viewer
+                .visual
+                .as_ref()
+                .and_then(|visual| {
+                    let text = visual::Text {
+                        view: &view,
+                        side: split.then_some(visual.right),
+                    };
+                    text.line(kept)
+                })
+                .unwrap_or(view.line_of(kept));
             viewer.cursors.insert(
                 scroll_key.0,
-                cursor::Cursor {
-                    line,
-                    number: cursor::side_number(&prepared.diff.rows, line, file.staged),
-                    text: cursor::text_hash(&prepared.diff.rows, line),
-                    diff: Arc::downgrade(&prepared),
-                    layout,
-                    height: view.top(kept) - shown,
-                },
+                cursor::Cursor::new(&prepared, line, file.staged, layout, view.top(kept) - shown),
             );
         }
         viewer.code_anchor = Some(CodeAnchor {
@@ -3249,6 +3610,10 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
     viewer.sideways = None;
     viewer.unfold = false;
     viewer.copy_lines = 0;
+    if viewer.visual_key.take().is_some() {
+        // No code is shown to select in, e.g. while it loads.
+        viewer.visual = None;
+    }
     // Files without a visible diff (binary, still loading) can still be opened.
     if viewer.hunk_key.take() == Some(HunkAction::Open)
         && let (Some(c), Some(index)) = (viewer.comparison.clone(), viewer.selected)
@@ -3380,6 +3745,7 @@ fn render_code_rows(
             horizontal_offset,
             zoom,
             None,
+            hunks.selection.as_ref(),
         )
         .or(reveal);
     }
@@ -3460,6 +3826,7 @@ fn render_wrapped_rows(
                     0.0,
                     zoom,
                     Some(wrap),
+                    hunks.selection.as_ref(),
                 )
             })
             .inner
@@ -3492,6 +3859,8 @@ struct HunkButtons {
     current: Option<usize>,
     /// Row of the cursor, and whether the keyboard acts on the diff.
     cursor: Option<(usize, bool)>,
+    /// Text selected with the keyboard.
+    selection: Option<visual::Selection>,
     /// The button clicked this frame, with the start row of its block.
     clicked: std::cell::Cell<Option<(HunkAction, usize)>>,
 }
@@ -3746,6 +4115,7 @@ fn render_code_row(
     horizontal_offset: f32,
     zoom: f32,
     wrap: Option<Wrap>,
+    selection: Option<&visual::Selection>,
 ) -> Option<std::ops::Range<usize>> {
     let row = &rows[row_index];
     ui.push_id(row_index, |ui| {
@@ -3755,6 +4125,15 @@ fn render_code_row(
             } else {
                 width
             };
+            let hidden = view::gap_lines(rows, row_index, prepared.diff.rows.len());
+            if selection.is_some_and(|selection| selection.covers(hidden.start)) {
+                let size = egui::vec2(row_width, row_height);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(ui.cursor().min, size),
+                    6.0,
+                    theme::palette(ui.visuals().dark_mode).selection,
+                );
+            }
             return gap_row(
                 ui, rows, row_index, count, row_width, row_height, prepared, zoom,
             );
@@ -3776,6 +4155,7 @@ fn render_code_row(
                 horizontal_offset,
                 zoom,
                 wrap,
+                selection,
             );
             cell(
                 ui,
@@ -3787,11 +4167,14 @@ fn render_code_row(
                 horizontal_offset,
                 zoom,
                 wrap,
+                selection,
             );
         } else {
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::hover());
-            cell(ui, prepared, row.left, false, true, rect, 0.0, zoom, wrap);
+            cell(
+                ui, prepared, row.left, false, true, rect, 0.0, zoom, wrap, selection,
+            );
         }
         None
     })
@@ -3944,6 +4327,7 @@ fn code_job(
     strong: egui::Color32,
     dark_mode: bool,
     wrap: Option<Wrap>,
+    marked: &Marked,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     match wrap {
@@ -3957,6 +4341,11 @@ fn code_job(
         .iter()
         .map(|span| span.end)
         .chain(emphasis.iter().flat_map(|range| [range.start, range.end]))
+        .chain(
+            [&marked.selected, &marked.caret]
+                .into_iter()
+                .flat_map(|range| [range.start, range.end]),
+        )
         .filter(|&cut| cut > 0 && cut < text.len() && text.is_char_boundary(cut))
         .collect();
     cuts.push(text.len());
@@ -3979,13 +4368,19 @@ fn code_job(
         let emphasized = emphasis
             .get(changed)
             .is_some_and(|range| range.start <= start);
+        let p = theme::palette(dark_mode);
+        let caret = marked.caret.contains(&start);
         job.append(
             &text[start..end].replace('\t', "    "),
             0.0,
             egui::TextFormat {
                 font_id: font.clone(),
-                color,
-                background: if emphasized {
+                color: if caret { p.on_accent } else { color },
+                background: if caret {
+                    p.accent
+                } else if marked.selected.contains(&start) {
+                    p.selection
+                } else if emphasized {
                     strong
                 } else {
                     egui::Color32::TRANSPARENT
@@ -3999,6 +4394,13 @@ fn code_job(
     job
 }
 
+/// Selected bytes of one line and those of the character under the cursor.
+#[derive(Default)]
+struct Marked {
+    selected: std::ops::Range<usize>,
+    caret: std::ops::Range<usize>,
+}
+
 fn cell(
     ui: &mut egui::Ui,
     prepared: &Prepared,
@@ -4009,6 +4411,7 @@ fn cell(
     horizontal_offset: f32,
     zoom: f32,
     wrap: Option<Wrap>,
+    selection: Option<&visual::Selection>,
 ) {
     let Some(index) = index else {
         return;
@@ -4099,6 +4502,40 @@ fn cell(
     text_ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
     let mut text_ui = text_ui;
     let mut text = row.text.as_str();
+    let mut marked = Marked::default();
+    // Side by side, unchanged lines are on both sides.
+    let selection = selection.filter(|s| s.side.is_none_or(|side| side == right));
+    if let Some(selection) = selection
+        && let Some(selected) = selection.bytes(&prepared.diff.rows, index)
+    {
+        let caret = selection
+            .head
+            .filter(|(line, _)| *line == index && selection.kind == visual::Kind::Chars)
+            .map(|(_, column)| visual::byte_at(text, column));
+        if selection.kind == visual::Kind::Lines {
+            let area = text_rect.expand2(egui::vec2(0.0, ui.spacing().item_spacing.y / 2.0));
+            let clip = area.intersect(ui.clip_rect());
+            let painter = ui.painter().with_clip_rect(clip);
+            painter.rect_filled(area, 0.0, p.selection);
+        } else if text.is_empty() {
+            // Show that an empty line is selected.
+            let start = text_ui.max_rect().left_top();
+            let size = egui::vec2(glyph, wrap.map_or(rect.height(), |wrap| wrap.line_height));
+            let fill = if caret.is_some() {
+                p.accent
+            } else {
+                p.selection
+            };
+            let area = egui::Rect::from_min_size(start, size);
+            text_ui.painter().rect_filled(area, 0.0, fill);
+        } else {
+            marked.selected = selected;
+        }
+        if let Some(start) = caret {
+            let length = text[start..].chars().next().map_or(0, char::len_utf8);
+            marked.caret = start..start + length;
+        }
+    }
     let mut syntax = prepared.line_syntax(index);
     let mut emphasis = prepared.emphasis.get(&index).map_or(&[][..], Vec::as_slice);
     if wrap.is_none() && prepared.line_widths[index] > LONG_LINE_CHARS {
@@ -4110,6 +4547,10 @@ fn cell(
         let first = (hidden / glyph) as usize / STEP * STEP;
         let count = ((clip.width().max(0.0) / glyph) as usize / STEP + 2) * STEP;
         let (range, column) = view::columns(text, first, count);
+        for marked in [&mut marked.selected, &mut marked.caret] {
+            let inside = |byte: usize| byte.clamp(range.start, range.end) - range.start;
+            *marked = inside(marked.start)..inside(marked.end);
+        }
         text = &text[range];
         // Lines this long have neither syntax colours nor emphasis.
         (syntax, emphasis) = (&[], &[]);
@@ -4124,6 +4565,7 @@ fn cell(
         emphasis_background(row.kind, dark_mode),
         dark_mode,
         wrap,
+        &marked,
     );
     let galley = text_ui.painter().layout_job(job);
     text_ui.add(egui::Label::new(galley).selectable(true));
@@ -5167,6 +5609,7 @@ mod presentation_tests {
             strong,
             true,
             None,
+            &Marked::default(),
         );
         assert_eq!(job.text, "let    x = 1");
         let sections: Vec<_> = job
@@ -5221,6 +5664,7 @@ mod presentation_tests {
                             egui::Color32::WHITE,
                             true,
                             Some(wrap),
+                            &Marked::default(),
                         );
                         let galley = ui.painter().layout_job(job);
                         let lines = view::visual_lines(view::display_width(&text), chars);
@@ -5364,6 +5808,7 @@ mod presentation_tests {
         for (split, wrap) in [(false, false), (true, false), (false, true), (true, true)] {
             let rows = &prepared.layouts[usize::from(split)];
             let hunks = HunkButtons {
+                selection: None,
                 stageable: true,
                 staged: split,
                 whole_file: false,

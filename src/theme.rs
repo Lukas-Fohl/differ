@@ -23,10 +23,10 @@ pub struct Palette {
     edge: Color32,
     ink: Color32,
     muted: Color32,
-    selection: Color32,
+    pub selection: Color32,
     pub accent: Color32,
     /// Text on an accent fill.
-    on_accent: Color32,
+    pub on_accent: Color32,
     pub added: Color32,
     pub removed: Color32,
     renamed: Color32,

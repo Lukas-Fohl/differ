@@ -31,6 +31,8 @@ pub enum Motion {
     Bottom,
     /// Scroll so the cursor is at the top, middle or bottom of the view.
     Place(Place),
+    /// Within the text, while selecting. Handled by the caller.
+    Text(crate::visual::Step),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +72,9 @@ pub struct Cursor {
     pub number: Option<usize>,
     /// Hash of its text, to follow it when lines are added above it.
     pub text: u64,
+    pub around: Around,
+    /// Its own old and new line number.
+    pub numbers: (Option<usize>, Option<usize>),
     pub diff: std::sync::Weak<crate::Prepared>,
     pub layout: Layout,
     /// Distance from the top of the view to the top of its row.
@@ -99,14 +104,27 @@ pub fn numbered_line(lines: &[DiffLine], number: usize, old: bool) -> usize {
 pub fn text_hash(lines: &[DiffLine], line: usize) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
-    lines.get(line).map(|line| &line.text).hash(&mut hasher);
+    // Enough to tell lines apart, also in minified files.
+    let text = lines.get(line).map(|line| line.text.as_bytes());
+    text.map(|text| (text.len(), &text[..text.len().min(4096)]))
+        .hash(&mut hasher);
     hasher.finish()
 }
 
-/// Where the cursor's line is in a diff that was read again: at the line
-/// number it had, or the closest line to that with the same text.
+/// The lines around one, to tell it from others with the same text.
+pub type Around = [u64; 6];
+
+pub fn around(lines: &[DiffLine], line: usize) -> Around {
+    [-3, -2, -1, 1, 2, 3].map(|distance| {
+        line.checked_add_signed(distance)
+            .map_or(0, |line| text_hash(lines, line))
+    })
+}
+
+/// Where the cursor's line is in a diff that was read again: the line with
+/// the same text whose surroundings match best, then the one that kept its
+/// number on either side, then the closest to where it should be.
 pub fn find_again(lines: &[DiffLine], cursor: &Cursor, old: bool) -> usize {
-    let same = |line: usize| text_hash(lines, line) == cursor.text;
     let expected = if side_number(lines, cursor.line, old) == cursor.number {
         cursor.line
     } else {
@@ -114,13 +132,53 @@ pub fn find_again(lines: &[DiffLine], cursor: &Cursor, old: bool) -> usize {
             .number
             .map_or(0, |number| numbered_line(lines, number, old))
     };
-    if same(expected) {
-        return expected;
-    }
     (0..lines.len())
-        .filter(|&line| same(line))
-        .min_by_key(|line| line.abs_diff(expected))
+        .filter(|&line| text_hash(lines, line) == cursor.text)
+        .max_by_key(|&line| {
+            let alike = around(lines, line)
+                .iter()
+                .zip(&cursor.around)
+                .filter(|(now, before)| now == before)
+                .count();
+            let shown = &lines[line];
+            let numbered = shown.old.is_some() && shown.old == cursor.numbers.0
+                || shown.new.is_some() && shown.new == cursor.numbers.1;
+            (alike, numbered, std::cmp::Reverse(line.abs_diff(expected)))
+        })
         .unwrap_or(expected)
+}
+
+impl Cursor {
+    /// On diff line `line`; `old` is the side that staging leaves alone.
+    pub fn new(
+        prepared: &std::sync::Arc<crate::Prepared>,
+        line: usize,
+        old: bool,
+        layout: Layout,
+        height: f32,
+    ) -> Self {
+        let lines = &prepared.diff.rows;
+        Self {
+            line,
+            number: side_number(lines, line, old),
+            text: text_hash(lines, line),
+            around: around(lines, line),
+            numbers: lines.get(line).map_or((None, None), |l| (l.old, l.new)),
+            diff: std::sync::Arc::downgrade(prepared),
+            layout,
+            height,
+        }
+    }
+
+    /// Find its line in a diff that was read again.
+    pub fn follow(&mut self, prepared: &std::sync::Arc<crate::Prepared>, old: bool) {
+        let diff = std::sync::Arc::downgrade(prepared);
+        if !self.diff.ptr_eq(&diff) {
+            let lines = &prepared.diff.rows;
+            let line = find_again(lines, self, old);
+            *self = Self::new(prepared, line, old, self.layout, self.height);
+        }
+    }
 }
 
 /// The line of the working-tree file to open an editor at for diff line `line`.
@@ -226,6 +284,12 @@ impl Rows<'_> {
     /// `row`, or the closest row in view at `offset`. With `margin`, also keep
     /// clear of the edges of the view unless they are the edges of the file.
     pub fn keep_in_view(&self, row: usize, offset: f32, margin: bool) -> usize {
+        let (top, bottom) = (self.top(row), self.bottom(row));
+        let end = offset + self.viewport;
+        if bottom - top > self.viewport && top < end && bottom > offset {
+            // Taller than the view, so never wholly in it.
+            return row;
+        }
         let (mut first, mut last) = self.visible(offset);
         if margin && last - first >= 2 * self.margin() {
             if first > 0 {
@@ -236,6 +300,11 @@ impl Rows<'_> {
             }
         }
         row.clamp(first, last)
+    }
+
+    /// Whether any part of `row` is in view at `offset`.
+    pub fn touches(&self, row: usize, offset: f32) -> bool {
+        self.top(row) < offset + self.viewport && self.bottom(row) > offset
     }
 
     /// The scroll offset closest to `offset` that shows `row` with some rows
@@ -316,7 +385,7 @@ impl Rows<'_> {
 
     /// Apply `motion` to the cursor (if there is one yet) and scroll offset.
     pub fn apply(&self, motion: Motion, cursor: &mut Option<usize>, offset: &mut f32) {
-        if self.rows.is_empty() {
+        if self.rows.is_empty() || matches!(motion, Motion::Text(_)) {
             return;
         }
         if let Motion::Changes(count) = motion {
@@ -396,7 +465,7 @@ impl Rows<'_> {
                 *offset = self.reveal(row, *offset);
             }
             Motion::Place(place) => *offset = self.place(row, place),
-            Motion::Changes(_) => {}
+            Motion::Changes(_) | Motion::Text(_) => {}
         }
         *cursor = Some(row);
     }
@@ -421,6 +490,8 @@ mod tests {
             line: 2,
             number: side_number(&before.rows, 2, false),
             text: text_hash(&before.rows, 2),
+            around: around(&before.rows, 2),
+            numbers: (before.rows[2].old, before.rows[2].new),
             diff: std::sync::Weak::new(),
             layout,
             height: 0.0,

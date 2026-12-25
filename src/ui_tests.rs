@@ -950,6 +950,496 @@ fn yy_copies_lines() {
     assert!(h.query_by_label("Copied 9 lines").is_none());
 }
 
+/// The text put on the clipboard by the last frames, after typing `keys`.
+fn copied(harness: &mut Harness<'_, Scene>, keys: &str) -> String {
+    let mut text = String::new();
+    for key in keys.chars() {
+        type_keys(harness, &key.to_string());
+        text.extend(clipboard(harness));
+    }
+    text
+}
+
+fn clipboard(harness: &Harness<'_, Scene>) -> Option<String> {
+    let commands = &harness.output().platform_output.commands;
+    commands.iter().find_map(|command| match command {
+        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn v_selects_and_copies_characters() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    // On the removed line `    viewer.redraw(0);`, from its first word.
+    assert_eq!(copied(&mut h, "lvey"), "viewer");
+    assert!(h.query_by_label("Copied selection").is_some());
+    assert!(h.state().viewer.visual.is_none());
+    // The cursor went back to where the text starts.
+    assert_eq!(copied(&mut h, "v2ly"), "vie");
+    assert_eq!(copied(&mut h, "vwwoy"), "viewer.r");
+    assert_eq!(copied(&mut h, "v0y"), "    v");
+    assert_eq!(copied(&mut h, "v$y"), "    viewer.redraw(0);");
+    // Over lines; `$` keeps to the line ends.
+    assert_eq!(
+        copied(&mut h, "v$jy"),
+        "    viewer.redraw(0);\n    viewer.redraw_all(0, true);"
+    );
+    // Upwards from the other end.
+    assert_eq!(
+        copied(&mut h, "jv0oky"),
+        "  viewer.redraw(0);\n ".trim_start_matches("  ")
+    );
+    assert_eq!(staging(&h), 0);
+}
+
+#[test]
+fn capital_v_selects_and_copies_lines() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    let lines = "    viewer.redraw(0);\n    viewer.redraw_all(0, true);";
+    assert_eq!(copied(&mut h, "lVjy"), lines);
+    assert!(h.query_by_label("Copied 2 lines").is_some());
+    assert_eq!(cursor_line(&h), Some(13));
+    // `v` and `V` turn into each other; the same key again stops.
+    assert_eq!(copied(&mut h, "vjVy"), lines);
+    type_keys(&mut h, "Vjv");
+    assert_eq!(
+        h.state().viewer.visual.as_ref().map(|v| v.kind),
+        Some(visual::Kind::Chars)
+    );
+    type_keys(&mut h, "v");
+    assert!(h.state().viewer.visual.is_none());
+    assert_eq!(cursor_line(&h), Some(14), "the cursor stays");
+    // A fold is copied with the lines it hides.
+    let all = copied(&mut h, "ggVGy");
+    assert_eq!(all.lines().count(), sample_diff().rows.len());
+    // From the file list, too, and it does not matter how fast one types.
+    let mut h = harness(working_tree(), SIZES[0]);
+    use egui::Key;
+    type_at_once(
+        &mut h,
+        &[
+            (Key::V, true, "V"),
+            (Key::J, false, "j"),
+            (Key::Y, false, "y"),
+        ],
+    );
+    assert_eq!(pane(&h), Pane::Diff);
+    assert!(h.query_by_label("Copied 2 lines").is_some());
+}
+
+#[test]
+fn selecting_side_by_side_stays_on_one_side() {
+    let split = || {
+        let mut scene = working_tree();
+        scene.viewer.settings.split = true;
+        harness(scene, SIZES[1])
+    };
+    let mut h = split();
+    assert_eq!(
+        copied(&mut h, "lVjy"),
+        "    viewer.redraw_all(0, true);\n    // Keep the selection in view."
+    );
+    // Clicking the old code selects there.
+    let mut h = split();
+    let old = h.get_by_label_contains("viewer.redraw(0)").rect();
+    click(&mut h, old.left_center() + egui::vec2(3.0, 0.0), 1);
+    h.step();
+    assert_eq!(copied(&mut h, "Vy"), "    viewer.redraw(0);");
+}
+
+#[test]
+fn a_selection_ends_and_never_stages() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "lvsx< >J<Tab>".replace("< >", " ").as_str());
+    assert_eq!(staging(&h), 0);
+    assert_eq!(selected_path(&h), "src/app/main.rs");
+    assert!(h.state().viewer.visual.is_some());
+    // Arrow keys extend it instead of changing the file.
+    type_keys(&mut h, "<Down>");
+    assert_eq!(selected_path(&h), "src/app/main.rs");
+    assert_eq!(cursor_line(&h), Some(14));
+    // Escape first drops an unfinished command, then the selection.
+    type_keys(&mut h, "3<Escape>");
+    assert!(h.state().viewer.visual.is_some());
+    type_keys(&mut h, "<Escape>");
+    assert!(h.state().viewer.visual.is_none());
+    // So do the file list, another file and the mouse.
+    type_keys(&mut h, "v^wh");
+    assert!(h.state().viewer.visual.is_none());
+    type_keys(&mut h, "V");
+    let line = h.get_all_by_label_contains("Keep the selection").next();
+    let line = line.expect("a changed line").rect();
+    click(&mut h, line.left_center() + egui::vec2(3.0, 0.0), 1);
+    h.step();
+    assert!(h.state().viewer.visual.is_none());
+}
+
+#[test]
+fn v_starts_at_the_clicked_character_and_ctrl_c_copies() {
+    for wrap in [false, true] {
+        let mut scene = working_tree();
+        scene.viewer.settings.wrap = wrap;
+        let mut h = harness(scene, SIZES[0]);
+        let line = h.get_by_label_contains("redraw_all(0").rect();
+        let glyph = line.width() / "    viewer.redraw_all(0, true);".len() as f32;
+        // The r of redraw_all.
+        click(
+            &mut h,
+            line.left_center() + egui::vec2(11.5 * glyph, 0.0),
+            1,
+        );
+        h.step();
+        type_keys(&mut h, "ve");
+        h.event(egui::Event::Copy);
+        h.step();
+        assert_eq!(clipboard(&h).as_deref(), Some("redraw_all"), "{wrap}");
+        assert!(h.state().viewer.visual.is_none());
+    }
+}
+
+#[test]
+fn a_selection_survives_lines_added_above_it() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "lVj");
+    let mut diff = sample_diff();
+    let mut line = diff.rows[0].clone();
+    line.text = "// new first line".into();
+    line.kind = LineKind::Added;
+    line.old = None;
+    diff.rows.insert(0, line);
+    for row in &mut diff.rows[1..] {
+        row.new = row.new.map(|new| new + 1);
+    }
+    let prepared = Arc::new(Prepared::new(diff));
+    h.state_mut().viewer.cache.insert(2, Ok(prepared));
+    h.step();
+    assert_eq!(
+        copied(&mut h, "y"),
+        "    viewer.redraw(0);\n    viewer.redraw_all(0, true);"
+    );
+}
+
+#[test]
+fn selecting_scrolls_sideways_to_the_cursor() {
+    for split in [false, true] {
+        let mut diff = sample_diff();
+        diff.rows[13].text = format!("start {}end", "x".repeat(400));
+        diff.rows[14].text = diff.rows[13].text.clone();
+        let mut scene = working_tree();
+        scene.viewer.settings.split = split;
+        scene
+            .viewer
+            .cache
+            .insert(2, Ok(Arc::new(Prepared::new(diff))));
+        let mut h = harness(scene, SIZES[0]);
+        type_keys(&mut h, "lv$");
+        h.run_steps(3);
+        assert!(h.state().viewer.code_scroll_x > 1000.0, "{split}");
+        type_keys(&mut h, "0");
+        h.run_steps(3);
+        assert_eq!(h.state().viewer.code_scroll_x, 0.0, "{split}");
+    }
+}
+
+/// Show `diff` for the selected file, as after a refresh.
+fn read_again(harness: &mut Harness<'_, Scene>, diff: FileDiff) {
+    let prepared = Arc::new(Prepared::new(diff));
+    let index = harness.state().viewer.selected.unwrap();
+    let cache = &mut harness.state_mut().viewer.cache;
+    cache.insert(index, Ok(prepared));
+    harness.step();
+}
+
+/// A diff of `lines`, numbered on both sides.
+fn diff_of(lines: &[(LineKind, &str)]) -> FileDiff {
+    let (mut old, mut new) = (0, 0);
+    let rows = lines
+        .iter()
+        .map(|&(kind, text)| {
+            let on_old = matches!(kind, LineKind::Context | LineKind::Removed);
+            let on_new = matches!(kind, LineKind::Context | LineKind::Added);
+            old += usize::from(on_old);
+            new += usize::from(on_new);
+            git::DiffLine {
+                old: on_old.then_some(old),
+                new: on_new.then_some(new),
+                text: text.into(),
+                kind,
+            }
+        })
+        .collect();
+    FileDiff {
+        rows,
+        summary: None,
+    }
+}
+
+fn showing(diff: FileDiff, split: bool, wrap: bool) -> Harness<'static, Scene> {
+    let mut scene = working_tree();
+    scene.viewer.settings.split = split;
+    scene.viewer.settings.wrap = wrap;
+    let prepared = Arc::new(Prepared::new(diff));
+    scene.viewer.cache.insert(2, Ok(prepared));
+    harness(scene, SIZES[0])
+}
+
+#[test]
+fn a_selection_keeps_its_side_when_the_view_changes() {
+    let added = "    viewer.redraw_all(0, true);\n    // Keep the selection in view.";
+    for from_split in [false, true] {
+        let mut scene = working_tree();
+        scene.viewer.settings.split = from_split;
+        let mut h = harness(scene, SIZES[0]);
+        type_keys(&mut h, if from_split { "lVj" } else { "ljVj" });
+        h.state_mut().viewer.settings.split = !from_split;
+        h.run_steps(3);
+        assert_eq!(copied(&mut h, "y"), added, "{from_split}");
+    }
+}
+
+#[test]
+fn a_selection_in_unfolded_lines_survives_an_edit() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "lgg<Enter>jjjV");
+    let mut diff = sample_diff();
+    let text = diff.rows[3].text.clone();
+    diff.rows.last_mut().unwrap().text = "} // edited".into();
+    read_again(&mut h, diff.clone());
+    assert_eq!(copied(&mut h, "y"), text);
+    // The lines stay unfolded.
+    assert_eq!(cursor_line(&h), Some(3));
+    assert_eq!(copied(&mut h, "Vy"), text);
+    // Lines that were only shown because of a change nearby are not folded
+    // away from under the selection either.
+    let mut h = harness(working_tree(), SIZES[0]);
+    let text = copied(&mut h, "lkkVjy");
+    type_keys(&mut h, "Vj");
+    for line in 13..16 {
+        diff.rows[line].kind = LineKind::Context;
+    }
+    read_again(&mut h, diff);
+    assert_eq!(text.lines().count(), 2);
+    assert_eq!(copied(&mut h, "y"), text);
+}
+
+#[test]
+fn the_moving_end_follows_its_side_when_lines_pair_up_anew() {
+    use LineKind::*;
+    let mut lines = vec![
+        (Context, "c"),
+        (Removed, "old a"),
+        (Removed, "old b"),
+        (Added, "x"),
+        (Added, "y"),
+        (Context, "z"),
+    ];
+    let mut h = showing(diff_of(&lines), true, false);
+    type_keys(&mut h, "lggjVj");
+    lines.insert(3, (Added, "w"));
+    read_again(&mut h, diff_of(&lines));
+    assert_eq!(copied(&mut h, "y"), "x\ny");
+}
+
+#[test]
+fn holding_y_or_escape_acts_once() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    let hold = |h: &mut Harness<'_, Scene>, key: egui::Key| {
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            h.input_mut().events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+            texts.extend(clipboard(h));
+        }
+        texts
+    };
+    type_keys(&mut h, "lkVjj");
+    assert_eq!(hold(&mut h, egui::Key::Y).len(), 1);
+    h.state_mut().viewer.file_filter = "main".into();
+    type_keys(&mut h, "V");
+    hold(&mut h, egui::Key::Escape);
+    assert!(h.state().viewer.visual.is_none());
+    assert_eq!(h.state().viewer.file_filter, "main");
+}
+
+#[test]
+fn copying_nothing_leaves_the_clipboard_alone() {
+    use LineKind::*;
+    let lines = [(Context, "a"), (Added, "b"), (Note, "\\ No newline")];
+    for split in [false, true] {
+        let mut h = showing(diff_of(&lines), split, false);
+        type_keys(&mut h, "lGVy");
+        assert_eq!(clipboard(&h), None, "{split}");
+        assert!(h.query_by_label("Nothing to copy here").is_some());
+    }
+}
+
+#[test]
+fn a_selection_ends_when_there_is_no_code_any_more() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "lV");
+    let binary = FileDiff {
+        rows: Vec::new(),
+        summary: Some("Binary files differ".into()),
+    };
+    read_again(&mut h, binary);
+    assert!(h.state().viewer.visual.is_none());
+    // Nor is anything else selected when the file is deleted.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "ljVj");
+    let mut deleted = sample_diff();
+    deleted.rows.retain(|line| line.kind != LineKind::Added);
+    for line in &mut deleted.rows {
+        (line.kind, line.new) = (LineKind::Removed, None);
+    }
+    read_again(&mut h, deleted);
+    assert!(h.state().viewer.visual.is_none());
+    // While loading, Escape still works.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "lV");
+    h.state_mut().viewer.cache.clear();
+    type_keys(&mut h, "<Escape>");
+    assert!(h.state().viewer.visual.is_none());
+}
+
+#[test]
+fn the_end_of_a_tall_wrapped_line_comes_into_view() {
+    let long = "ab ".repeat(3000);
+    let mut h = showing(diff_of(&[(LineKind::Added, &long)]), false, true);
+    let offset = |h: &Harness<'_, Scene>| {
+        let offsets = &h.state().viewer.scroll_offsets;
+        offsets.values().copied().fold(0.0, f32::max)
+    };
+    type_keys(&mut h, "lv$");
+    h.run_steps(3);
+    assert!(offset(&h) > 100.0, "{}", offset(&h));
+    type_keys(&mut h, "0");
+    h.run_steps(3);
+    assert_eq!(offset(&h), 0.0);
+    // Reading on by line still works.
+    type_keys(&mut h, "j");
+    assert!(offset(&h) > 0.0);
+}
+
+#[test]
+fn the_clicked_character_is_found_again_after_an_edit() {
+    let edited = || {
+        let mut diff = sample_diff();
+        let mut line = diff.rows[0].clone();
+        (line.text, line.kind, line.old) = ("// new".into(), LineKind::Added, None);
+        diff.rows.insert(0, line);
+        for row in &mut diff.rows[1..] {
+            row.new = row.new.map(|new| new + 1);
+        }
+        diff
+    };
+    for (keys, expected) in [("vey", "redraw_all"), ("kvey", "viewer")] {
+        let mut h = harness(working_tree(), SIZES[0]);
+        let line = h.get_by_label_contains("redraw_all(0").rect();
+        let glyph = line.width() / 31.0;
+        click(
+            &mut h,
+            line.left_center() + egui::vec2(11.5 * glyph, 0.0),
+            1,
+        );
+        h.step();
+        read_again(&mut h, edited());
+        assert_eq!(copied(&mut h, keys), expected);
+    }
+}
+
+#[test]
+fn a_clicked_line_cut_off_by_the_edge_is_the_one_selected() {
+    let texts: Vec<_> = (0..200).map(|n| format!("line {n}")).collect();
+    let lines: Vec<_> = texts
+        .iter()
+        .map(|text| (LineKind::Added, text.as_str()))
+        .collect();
+    let mut cut_off = 0;
+    // On its text and to the right of it, where egui does not scroll.
+    let cases = [(3.0, "Vy"), (300.0, "Vy"), (300.0, "v0y")];
+    for (height, (x, keys)) in (600..620).flat_map(|h| cases.map(|case| (h, case))) {
+        let mut scene = working_tree();
+        let prepared = Arc::new(Prepared::new(diff_of(&lines)));
+        scene.viewer.cache.insert(2, Ok(prepared));
+        let mut h = harness(scene, (941.0, height as f32));
+        type_keys(&mut h, "lgg");
+        let viewer = &h.state().viewer;
+        let pitch = CODE_ROW_HEIGHT + h.ctx.style().spacing.item_spacing.y;
+        let row = (viewer.code_height / pitch) as usize;
+        let first = h.get_by_label("line 0").rect();
+        let text = h.get_by_label(&format!("line {row}")).rect();
+        // Its first pixels, whatever is left of it.
+        let shown = viewer.code_height - row as f32 * pitch;
+        if shown < 6.0 {
+            continue;
+        }
+        cut_off += usize::from(shown < CODE_ROW_HEIGHT);
+        assert!(text.top() > first.top());
+        click(&mut h, text.left_top() + egui::vec2(x, 4.0), 1);
+        h.run_steps(10);
+        let text = copied(&mut h, keys);
+        assert_eq!(text, format!("line {row}"), "{height} {x} {keys}");
+    }
+    assert!(cut_off > 3);
+}
+
+#[test]
+fn j_and_clicks_reach_a_line_taller_than_the_view() {
+    let long = "ab ".repeat(3000);
+    let lines = [
+        (LineKind::Added, "a"),
+        (LineKind::Added, "mid"),
+        (LineKind::Added, &long),
+        (LineKind::Added, "end"),
+    ];
+    let mut h = showing(diff_of(&lines), false, true);
+    type_keys(&mut h, "lggjj");
+    assert_eq!(cursor_line(&h), Some(2));
+    type_keys(&mut h, "gg");
+    let text = h.get_by_label_contains("ab ab").rect();
+    click(&mut h, text.left_top() + egui::vec2(3.0, 100.0), 1);
+    h.run_steps(5);
+    assert_eq!(copied(&mut h, "Vy"), long);
+}
+
+#[test]
+fn a_selection_stays_put_among_lines_with_the_same_text() {
+    use LineKind::*;
+    for kind in [Context, Removed] {
+        let names: Vec<_> = (0..8).map(|n| format!("fn f{n}() {{")).collect();
+        let mut lines = vec![(Added, "first")];
+        for name in &names {
+            lines.extend([(kind, name.as_str()), (kind, "    body();"), (kind, "}")]);
+            lines.push((kind, ""));
+        }
+        for (keys, added) in [("Vjj", 1), ("Vjj", 4), ("Vkk", 1), ("Vkk", 4)] {
+            let mut h = showing(diff_of(&lines), false, false);
+            h.state_mut().viewer.settings.full = true;
+            // The fifth function, or the end of the third to the fourth.
+            type_keys(&mut h, "lgg17j");
+            type_keys(&mut h, keys);
+            let selection = |h: &mut Harness<'_, Scene>| copied(h, "y");
+            let mut same = showing(diff_of(&lines), false, false);
+            same.state_mut().viewer.settings.full = true;
+            type_keys(&mut same, "lgg17j");
+            type_keys(&mut same, keys);
+            let expected = selection(&mut same);
+            assert_eq!(expected.lines().count(), 3);
+            let mut edited = vec![(Added, "new"); added];
+            edited.extend(&lines);
+            read_again(&mut h, diff_of(&edited));
+            assert_eq!(selection(&mut h), expected, "{kind:?} {keys} {added}");
+        }
+    }
+}
+
 /// Hunk keys only ever act on the change the cursor is on.
 #[test]
 fn x_stages_the_change_under_the_cursor_and_h_never_does() {
@@ -1258,6 +1748,21 @@ fn snapshots() {
     ];
     // One harness at a time; report every mismatch together at the end.
     let mut results = egui_kittest::SnapshotResults::new();
+    for (name, light, keys) in [
+        ("visual_chars_941x700", false, "l3gg10jvjjjww"),
+        ("visual_lines_941x700", false, "lkVjjj"),
+        ("visual_light_941x700", true, "lvjje"),
+    ] {
+        let mut scene = working_tree();
+        if light {
+            scene.viewer.settings.theme = settings::Theme::Light;
+        }
+        let mut harness = harness(scene, (941.0, 700.0));
+        type_keys(&mut harness, keys);
+        harness.run_steps(4);
+        harness.snapshot(name);
+        results.extend_harness(&mut harness);
+    }
     for (name, make, size) in scenes {
         let mut harness = harness(make(), size);
         harness.snapshot(name);

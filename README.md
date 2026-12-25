@@ -77,6 +77,7 @@ Select a changed file in the collapsible tree. Working-tree files are grouped in
   | **Enter** or **zo** | Show the folded lines under the cursor |
   | **zR** / **zM** | Full file / changes only |
   | **yy** / **3yy** | Copy the line / three lines |
+  | **v** / **V** | Select characters / whole lines, from the cursor or the character last clicked. Move with the keys above, or by **h**/**l**, **w**/**b**/**e**, **0**/**^**/**$** within the text; **o** goes to the other end, **y** or **Ctrl+C** copies, **Esc** stops. Folded lines in between are copied too, and side by side only one side is selected |
   | **From either pane** | |
   | **}** / **{** or **Ctrl+J** / **Ctrl+K** | Next / previous blank line or fold |
   | **n** / **p**, **]c** / **[c**, **Alt+J** / **Alt+K** or **Alt+↓** / **Alt+↑** | Next / previous change |
