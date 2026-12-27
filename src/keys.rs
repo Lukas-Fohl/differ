@@ -247,14 +247,6 @@ pub fn reveal_if_requested(response: &egui::Response, selected: bool) {
     }
 }
 
-/// Reveal the selected sidebar row when the sidebar is next drawn, for
-/// selections made after it was drawn this frame.
-pub fn reveal_next_frame(ctx: &egui::Context) {
-    let pass = ctx.cumulative_pass_nr() + 1;
-    ctx.data_mut(|d| d.insert_temp(reveal_id(), pass));
-    ctx.request_repaint();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

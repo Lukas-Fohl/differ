@@ -1,4 +1,5 @@
 mod cursor;
+mod garden;
 mod highlight;
 mod keys;
 mod loader;
@@ -10,7 +11,6 @@ mod toast;
 mod ui_tests;
 mod vim;
 mod visual;
-mod wave;
 
 use cursor::Sideways;
 use differ::{
@@ -1558,13 +1558,24 @@ fn sheet_frame(ctx: &egui::Context, focused: bool, outer_margin: egui::Margin) -
     } else {
         style.visuals.window_stroke
     };
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(style.visuals.extreme_bg_color)
         .stroke(stroke)
-        .corner_radius(16)
-        .shadow(theme::shadow(!style.visuals.dark_mode))
         .inner_margin(egui::Margin::symmetric(14, 10))
-        .outer_margin(outer_margin)
+        .outer_margin(outer_margin);
+    if theme::garden() {
+        let mut margin = egui::Margin::symmetric(14, 10);
+        margin.top += garden::OVERHANG as i8;
+        frame
+            .corner_radius(egui::CornerRadius {
+                sw: 14,
+                se: 14,
+                ..Default::default()
+            })
+            .inner_margin(margin)
+    } else {
+        frame
+    }
 }
 
 fn startup_repo(
@@ -1632,6 +1643,10 @@ fn main() {
     let viewer = Viewer::start(options, store.last_attempted.clone());
     // Load the syntax definitions while the window opens.
     thread::spawn(highlight::warm_up);
+    if garden::chosen(&viewer) {
+        let light = viewer.settings.theme.is_light(None);
+        thread::spawn(move || garden::warm_up(light));
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("differ")
@@ -1764,7 +1779,7 @@ fn project_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
         .unwrap_or(repo.as_os_str())
         .to_string_lossy();
     let title = egui::RichText::new(name.as_ref())
-        .font(theme::display(ui.ctx(), 26.0))
+        .font(theme::display(ui.ctx(), 15.0))
         .strong();
     let button = ui
         .add(egui::Button::new(title).truncate())
@@ -1894,14 +1909,12 @@ fn empty_state(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
         egui::Frame::new()
             .fill(ui.visuals().panel_fill)
             .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-            .corner_radius(16)
+            .corner_radius(6)
             .inner_margin(egui::Margin::same(margin as i8))
             .show(ui, |ui| {
                 ui.set_width(inner_width);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 ui.vertical_centered(|ui| {
-                    wave::silence(ui);
-                    ui.add_space(8.0);
                     ui.label(egui::RichText::new("No changes").heading().strong());
                     ui.add_space(2.0);
                     ui.weak(if c.working_tree {
@@ -2101,7 +2114,7 @@ fn view_toggles(ui: &mut egui::Ui, viewer: &mut Viewer) {
 fn header_chip(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
     egui::Frame::new()
         .fill(ui.visuals().widgets.hovered.bg_fill)
-        .corner_radius(10)
+        .corner_radius(theme::radius())
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).small().color(color))
@@ -2174,7 +2187,7 @@ fn diff_header(
                 let mut job = egui::text::LayoutJob::default();
                 let style = ui.style();
                 egui::RichText::new(name.as_ref())
-                    .font(theme::display(ui.ctx(), 26.0))
+                    .font(theme::display(ui.ctx(), 15.0))
                     .strong()
                     .append_to(
                         &mut job,
@@ -2349,6 +2362,18 @@ fn view_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
         }
         ui.checkbox(&mut viewer.settings.wrap, "Wrap lines")
             .on_hover_text("Soft-wrap long lines instead of scrolling horizontally");
+        ui.separator();
+        ui.label("Look");
+        ui.radio_value(&mut viewer.settings.look, settings::Look::Garden, "Garden")
+            .on_hover_text("Every changed file is a plant that blooms once it is staged");
+        if viewer.settings.look == settings::Look::Garden {
+            ui.indent("garden", |ui| {
+                ui.checkbox(&mut viewer.settings.low_garden, "Keep it low")
+                    .on_hover_text("Leave more room for the code");
+            });
+        }
+        ui.radio_value(&mut viewer.settings.look, settings::Look::Plain, "Plain")
+            .on_hover_text("Neutral greys and nothing else");
         ui.separator();
         ui.label("Theme");
         let before = viewer.settings.theme;
@@ -2680,10 +2705,25 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
                         egui::vec2(width, ui.spacing().interact_size.y),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(shown).weak()).truncate(),
-                            )
-                            .on_hover_text(&line);
+                            let backing = ui.painter().add(egui::Shape::Noop);
+                            let garden = theme::garden();
+                            if garden {
+                                ui.add_space(15.0);
+                            }
+                            let label = ui
+                                .add(egui::Label::new(egui::RichText::new(shown).weak()).truncate())
+                                .on_hover_text(&line);
+                            if garden {
+                                // Something to read it on in front of the sky.
+                                ui.painter().set(
+                                    backing,
+                                    egui::Shape::rect_filled(
+                                        label.rect.expand2(egui::vec2(11.0, 3.0)),
+                                        theme::radius(),
+                                        ui.visuals().widgets.inactive.bg_fill.gamma_multiply(0.85),
+                                    ),
+                                );
+                            }
                         },
                     );
                 }
@@ -2767,11 +2807,17 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
     }
     vim::handle_shortcuts(ctx, viewer);
     let light = viewer.is_light(ctx);
-    theme::apply(ctx, light);
+    theme::apply(ctx, light, viewer.settings.look);
+    let garden = theme::garden();
     ctx.style_mut(|style| style.spacing.scroll = scrollbar_style(false));
-    theme::paint_backdrop(ctx, light);
+    if garden {
+        garden::soil(ctx, light);
+    } else {
+        theme::paint_backdrop(ctx, light);
+    }
     let error_color = status_color('D', !light);
     handle_dropped_folder(ctx, viewer);
+    let planted = garden.then(|| garden::show(ctx, viewer, light));
     if let Some(c) = viewer.comparison.clone() {
         let max_sidebar_width = (ctx.content_rect().width() - 220.0 - SIDEBAR_DIVIDER_WIDTH)
             .clamp(settings::SIDEBAR_MIN, settings::SIDEBAR_MAX);
@@ -2780,10 +2826,11 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             .unwrap_or(viewer.settings.sidebar_width)
             .clamp(settings::SIDEBAR_MIN, max_sidebar_width);
         let frame = egui::Frame::new().inner_margin(egui::Margin {
-            left: 14,
+            // Room for the root, and for the turf that hangs into the panel.
+            left: if garden { garden::ROOT_SPACE as i8 } else { 14 },
             right: 2,
-            top: 10,
-            bottom: 8,
+            top: if garden { 18 } else { 10 },
+            bottom: if garden { 0 } else { 8 },
         });
         egui::SidePanel::left("files")
             .show_separator_line(false)
@@ -2791,9 +2838,14 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             .exact_width(sidebar_width)
             .resizable(false)
             .show(ctx, |ui| {
-                frame.show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    sidebar::panel(ui, viewer, &c);
+                theme::in_soil(ui, |ui| {
+                    if garden {
+                        garden::main_root(ui, ui.max_rect());
+                    }
+                    frame.show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        sidebar::panel(ui, viewer, &c, light);
+                    });
                 });
                 if ui.input(|i| i.pointer.any_pressed()) && ui.ui_contains_pointer() {
                     viewer.vim.pane = Pane::Files;
@@ -2820,30 +2872,16 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         viewer.sidebar_resize = None;
     }
     let left = if viewer.comparison.is_some() { 0 } else { 12 };
-    egui::TopBottomPanel::top("toolbar")
-        .show_separator_line(false)
-        .frame(egui::Frame::new().inner_margin(egui::Margin {
-            left: left + 4,
-            right: 14,
-            top: 12,
-            bottom: 8,
-        }))
-        .show(ctx, |ui| toolbar(ui, viewer));
-    // Short windows need the height for code, and one file needs no overview.
-    if let Some(c) = viewer
-        .comparison
-        .clone()
-        .filter(|c| c.files.len() > 1 && ctx.content_rect().height() >= 560.0)
-    {
-        egui::TopBottomPanel::top("wave")
+    if !garden {
+        egui::TopBottomPanel::top("toolbar")
             .show_separator_line(false)
             .frame(egui::Frame::new().inner_margin(egui::Margin {
                 left: left + 4,
-                right: 16,
-                top: 4,
-                bottom: 10,
+                right: 14,
+                top: 8,
+                bottom: 6,
             }))
-            .show(ctx, |ui| wave::show(ui, viewer, &c));
+            .show(ctx, |ui| toolbar(ui, viewer));
     }
     if viewer.selected.is_none() {
         viewer.vim.pane = Pane::Files;
@@ -2855,9 +2893,9 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         diff_focused,
         egui::Margin {
             left,
-            right: 12,
-            top: 2,
-            bottom: 12,
+            right: if garden { 14 } else { 0 },
+            top: 0,
+            bottom: if garden { 12 } else { 0 },
         },
     );
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
@@ -3453,6 +3491,11 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
                     ui.visuals().weak_text_color().gamma_multiply(0.18),
                 );
                 paint_change_overview(ui, marks_rect, rows, &prepared.diff);
+                if garden {
+                    let y = marks_rect.top() + bottom * marks_rect.height() - 26.0;
+                    let edge = egui::pos2(marks_rect.right(), y);
+                    garden::snail(ui, ui.painter(), edge);
+                }
                 let marks = marks
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Click or drag to jump to changes");
@@ -3587,6 +3630,9 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             viewer.hunk_action(ui.ctx(), &c, index, &prepared, action, block);
         }
     });
+    if let Some(planted) = &planted {
+        garden::front(ctx, viewer, planted, light);
+    }
     let refresh_error = viewer
         .refresh_error
         .as_ref()
@@ -3974,7 +4020,7 @@ fn hunk_buttons(
                         ui.spacing_mut().button_padding = egui::Vec2::ZERO;
                         ui.spacing_mut().interact_size.y = 0.0;
                         let text = egui::RichText::new(*label).font(font.clone());
-                        ui.put(rect, egui::Button::new(text).corner_radius(10))
+                        ui.put(rect, egui::Button::new(text).corner_radius(theme::radius()))
                     })
                     .inner
                 })
@@ -4044,7 +4090,7 @@ fn gap_row(
     // Not from the visuals: the scroll area recolours those for its scrollbar.
     let raised = theme::palette(ui.visuals().dark_mode).raised;
     let fill = raised.gamma_multiply(if response.hovered() { 1.0 } else { 0.45 });
-    ui.painter().rect_filled(rect, 6.0, fill);
+    ui.painter().rect_filled(rect, 0.0, fill);
     let body = egui::TextStyle::Body.resolve(ui.style());
     let font = egui::FontId::new(13.0 * zoom, body.family);
     let mut text = format!("··· {count} unchanged {noun} ···");
@@ -4090,7 +4136,9 @@ fn gap_row(
             if ui
                 .put(
                     button_rect,
-                    egui::Button::new(egui::RichText::new(label).font(font.clone())).small(),
+                    egui::Button::new(egui::RichText::new(label).font(font.clone()))
+                        .small()
+                        .wrap_mode(egui::TextWrapMode::Extend),
                 )
                 .on_hover_text(hover)
                 .clicked()
@@ -4130,7 +4178,7 @@ fn render_code_row(
                 let size = egui::vec2(row_width, row_height);
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(ui.cursor().min, size),
-                    6.0,
+                    0.0,
                     theme::palette(ui.visuals().dark_mode).selection,
                 );
             }
@@ -4280,7 +4328,8 @@ struct Gutter {
 /// glyphs are `glyph` wide. Side-by-side gutters take at most 60% of a cell.
 fn gutter(cell_width: f32, inline: bool, glyph: f32, digits: usize) -> Gutter {
     let numbers = digits.max(1) as f32 * glyph;
-    let pad = glyph;
+    // The garden has a vine or leaves before the numbers.
+    let pad = glyph * if theme::garden() { 3.4 } else { 1.0 };
     if inline {
         let old_right = pad + numbers;
         let new_right = old_right + 1.5 * glyph + numbers;
@@ -4306,11 +4355,10 @@ fn gutter(cell_width: f32, inline: bool, glyph: f32, digits: usize) -> Gutter {
 
 /// Stronger background for the changed words of a paired line.
 fn emphasis_background(kind: LineKind, dark_mode: bool) -> egui::Color32 {
-    let p = theme::palette(dark_mode);
     let strength = if dark_mode { 0.34 } else { 0.16 };
     match kind {
-        LineKind::Added => p.added.gamma_multiply(strength),
-        LineKind::Removed => p.removed.gamma_multiply(strength),
+        LineKind::Added => theme::row_tint(true, dark_mode).gamma_multiply(strength),
+        LineKind::Removed => theme::row_tint(false, dark_mode).gamma_multiply(strength),
         _ => egui::Color32::TRANSPARENT,
     }
 }
@@ -4422,24 +4470,41 @@ fn cell(
     let ink = ui.visuals().text_color();
     let weak = ui.visuals().weak_text_color();
     let (tint, foreground, prefix) = match row.kind {
-        LineKind::Added => (Some(p.added), p.added, "+"),
-        LineKind::Removed => (Some(p.removed), p.removed, "−"),
+        LineKind::Added => (Some(theme::row_tint(true, dark_mode)), p.added, "+"),
+        LineKind::Removed => (Some(theme::row_tint(false, dark_mode)), p.removed, "−"),
         LineKind::Note => (None, weak, " "),
         LineKind::Context => (None, ink, " "),
     };
     if let Some(tint) = tint {
         // Cover the spacing between rows, so a block reads as one shape.
         let block = rect.expand2(egui::vec2(0.0, ui.spacing().item_spacing.y / 2.0));
-        ui.painter().add(theme::fade(
-            block,
-            tint.gamma_multiply(if dark_mode { 0.22 } else { 0.13 }),
-            tint.gamma_multiply(if dark_mode { 0.07 } else { 0.04 }),
-        ));
         ui.painter().rect_filled(
-            block.with_max_x(block.left() + 3.0),
+            block,
             0.0,
-            tint.gamma_multiply(0.9),
+            tint.gamma_multiply(if dark_mode { 0.15 } else { 0.11 }),
         );
+        if theme::garden() {
+            let glyph =
+                ui.fonts_mut(|fonts| fonts.glyph_width(&egui::FontId::monospace(13.0 * zoom), 'M'));
+            let rows = &prepared.diff.rows;
+            let same = |other: Option<&git::DiffLine>| other.is_some_and(|o| o.kind == row.kind);
+            garden::margin(
+                ui.painter(),
+                block,
+                block.left() + 1.6 * glyph,
+                zoom,
+                row.kind == LineKind::Added,
+                !same(index.checked_sub(1).and_then(|i| rows.get(i))),
+                !same(rows.get(index + 1)),
+                index,
+            );
+        } else {
+            ui.painter().rect_filled(
+                block.with_max_x(block.left() + 3.0),
+                0.0,
+                tint.gamma_multiply(0.9),
+            );
+        }
     } else if row.kind == LineKind::Note {
         ui.painter().rect_filled(rect, 0.0, p.raised);
     }

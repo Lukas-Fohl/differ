@@ -135,6 +135,7 @@ fn scene(files: Vec<git::ChangedFile>, selected: Option<usize>) -> Scene {
     viewer.events = events;
     viewer.loading = false;
     viewer.settings.theme = settings::Theme::Dark;
+    viewer.settings.look = settings::Look::Plain;
     viewer.history = Some(history());
     let c = Arc::new(Comparison {
         repo: REPO.into(),
@@ -179,6 +180,12 @@ fn working_tree() -> Scene {
         changed("old/removed.txt", "D", false, 0, 14),
     ];
     scene(files, Some(2))
+}
+
+/// The same scene in the garden look.
+fn garden(mut scene: Scene) -> Scene {
+    scene.viewer.settings.look = settings::Look::Garden;
+    scene
 }
 
 fn harness(scene: Scene, (width, height): (f32, f32)) -> Harness<'static, Scene> {
@@ -552,19 +559,6 @@ fn folder_caret_collapses_and_double_click_stages() {
         .expect("a double click stages the folder");
     assert_eq!(staged.len(), 1);
     assert_eq!(staged[0].path, std::path::Path::new("old/removed.txt"));
-}
-
-#[test]
-fn clicking_the_waveform_selects_the_file_under_the_pointer() {
-    let mut harness = harness(working_tree(), SIZES[0]);
-    let wave = panel_rect(&harness.ctx, "wave");
-    // Staged files come first, in sidebar order: docs/guide.md, then main.rs.
-    click(&mut harness, wave.left_center() + egui::vec2(12.0, 0.0), 1);
-    assert_eq!(harness.state().viewer.selected, Some(1));
-    // The last unstaged file is README.md.
-    click(&mut harness, wave.right_center() - egui::vec2(20.0, 0.0), 1);
-    assert_eq!(harness.state().viewer.selected, Some(5));
-    assert!(!harness.state().viewer.staging_pending);
 }
 
 fn key(harness: &mut Harness<'_, Scene>, key: egui::Key, text: Option<&str>) {
@@ -1698,6 +1692,34 @@ fn the_shortcut_list_fits_and_blocks_other_keys() {
     }
 }
 
+/// Clicking a plant opens its file, and staging is what makes it bloom.
+#[test]
+fn garden_plants_open_their_files() {
+    let mut harness = harness(garden(working_tree()), (1280.0, 800.0));
+    assert_eq!(harness.state().viewer.selected, Some(2));
+    let first = harness.state().viewer.sidebar_order()[0];
+    harness.get_by_label("docs/guide.md").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().viewer.selected, Some(first));
+}
+
+/// The garden and its toolbar fit every window, with any number of files.
+#[test]
+fn garden_stays_inside_the_window() {
+    for size in SIZES.into_iter().chain([(420.0, 360.0), (3000.0, 1200.0)]) {
+        for count in [0, 1, 7, 300] {
+            let files = (0..count)
+                .map(|n| changed(&format!("src/{n}.rs"), "M", n % 3 == 0, n, n))
+                .collect();
+            let harness = harness(garden(scene(files, (count > 0).then_some(0))), size);
+            for widget in panel_widgets(&harness.ctx) {
+                let right = widget.interact_rect.right();
+                assert!(right <= size.0 + EPS, "{size:?}, {count} files: {right}");
+            }
+        }
+    }
+}
+
 #[test]
 fn snapshots() {
     let split = || {
@@ -1746,6 +1768,34 @@ fn snapshots() {
         ),
         ("working_tree_light_1900x1100", light, SIZES[1]),
     ];
+    let garden_by_day = || {
+        let mut scene = garden(working_tree());
+        scene.viewer.settings.full = true;
+        scene.viewer.settings.theme = settings::Theme::Light;
+        scene
+    };
+    let many = || {
+        let files = (0..40).map(|n| {
+            let path = format!("src/part_{}/file_{n}.rs", n / 9);
+            changed(&path, "M", n < 6, n * n, n)
+        });
+        garden(scene(files.collect(), Some(12)))
+    };
+    let gardens: [Shot; 5] = [
+        ("garden_day_1280x800", garden_by_day, (1280.0, 800.0)),
+        (
+            "garden_night_1280x800",
+            || garden(working_tree()),
+            (1280.0, 800.0),
+        ),
+        ("garden_many_1280x800", many, (1280.0, 800.0)),
+        ("garden_narrow_700x700", || garden(working_tree()), SIZES[2]),
+        (
+            "garden_no_changes_1280x800",
+            || garden(scene(Vec::new(), None)),
+            (1280.0, 800.0),
+        ),
+    ];
     // One harness at a time; report every mismatch together at the end.
     let mut results = egui_kittest::SnapshotResults::new();
     for (name, light, keys) in [
@@ -1763,7 +1813,7 @@ fn snapshots() {
         harness.snapshot(name);
         results.extend_harness(&mut harness);
     }
-    for (name, make, size) in scenes {
+    for (name, make, size) in scenes.into_iter().chain(gardens) {
         let mut harness = harness(make(), size);
         harness.snapshot(name);
         results.extend_harness(&mut harness);

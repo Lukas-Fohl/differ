@@ -32,7 +32,6 @@ Differ saves the theme (System, Light or Dark), diff layout, context mode, white
 
 Select a changed file in the collapsible tree. Working-tree files are grouped into **Staged** and **Unstaged** sections; an empty section is dimmed and shows `0`. Single-click previews that section’s diff. Use **Stage file** or **Unstage file** above the diff, the **+** / **−** button that appears at the right of a hovered or selected row, or double-click the file; the selection then moves to the next file in that section. All of these preserve its working-tree contents. The button on a directory row (or section header) stages or unstages all changed files beneath it, including nested directories; double-clicking a directory does the same. Click the arrow to the left of a directory or section to expand or collapse it. Partially staged files appear in both sections, marked **◐** (hover for details). In a narrow sidebar the marker, then the line counts, are hidden before a file name is shortened. Conflicted files must be resolved before using these actions, and staging is disabled while an update is running or auto-refresh is failing (hover the button for the reason).
 
-- **Waveform:** the strip above the diff shows the whole changeset, one pulse per file in sidebar order: added lines rise above the centre line, removed lines hang below it, and bigger changes are wider and taller (scaled down so small files stay visible). Hover for the path and counts, click to open a file, or drag to scrub through them. It is hidden for a single file and in windows shorter than 560 px.
 - **Line counts:** each row shows `+added −removed` (directories and sections show totals; binary files show `bin`). Untracked files up to 1 MiB are counted from their contents.
 - **Compact folders / List:** folder chains with a single child folder and no files render as one row such as `src/foo/bar`. **Tree / List** in the sidebar header switches between folders and a flat list of full paths; the choice is saved.
 - **Filter files…:** type to show only paths containing the text (case-insensitive, literal). Folders without matches are hidden and matching folders expand while filtering. Use **×** to clear. The filter survives refreshes and is cleared when opening another repository.
@@ -132,6 +131,15 @@ Compilation and automated tests run locally. Desktop interaction, including focu
 
 Branch/commit filter checks cover literal and Unicode matching and state preservation across refresh and history loading. Remaining manual desktop checks: dropdown focus, clear buttons, selection with active filters, empty results, and Load more.
 
+## Looks
+
+**View > Look** switches between two styles, each with a light and a dark theme:
+
+- **Garden** (default): every changed file is a plant in a meadow above the code. It is taller the more lines were added (on a logarithmic scale), has fallen leaves for removed lines, is a bud while unstaged and blooms once staged. Deleted files are wilted, and a stump once staged. Which flower a file gets has no meaning, but stays the same. The bee sits at the open file; click a plant to open it, hover for its path and counts. **Keep it low** leaves more room for the code, which short windows and large changesets do by themselves.
+- **Plain:** neutral greys.
+
+The artwork is drawn by `tools/garden_art.py`, which bakes it into `assets/garden`. It needs Python and a headless Chromium, but only when changing the artwork.
+
 ## Fonts
 
-The interface uses [Barlow](https://github.com/jpt/barlow) and code uses [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono). Both are bundled in `assets/fonts` under the SIL Open Font License.
+The Garden look uses [Cabin](https://github.com/impallari/Cabin) and [Comfortaa](https://github.com/googlefonts/comfortaa), the Plain look [Inter](https://github.com/rsms/inter), and code uses [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono). They are bundled in `assets/fonts` under the SIL Open Font License.
