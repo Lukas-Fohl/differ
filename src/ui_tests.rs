@@ -770,38 +770,33 @@ fn a_pending_prefix_times_out() {
 #[test]
 fn hjkl_in_the_file_list() {
     let mut h = harness(working_tree(), SIZES[0]);
-    assert_eq!(selected_path(&h), "src/app/main.rs");
-    type_keys(&mut h, "j");
-    let nested = "src/ui/widgets/deeply/nested/folder/structure/component_view.rs";
-    assert_eq!(selected_path(&h), nested);
-    type_keys(&mut h, "gg");
-    assert_eq!(selected_path(&h), "+docs/guide.md");
-    type_keys(&mut h, "2j");
-    assert_eq!(selected_path(&h), LONG_NAME);
-    type_keys(&mut h, "G");
-    assert_eq!(selected_path(&h), "README.md");
+    assert_eq!(list_row(&h), "src/app/main.rs");
+    type_keys(&mut h, "jj");
+    assert_eq!(list_row(&h), format!("{NESTED}component_view.rs"));
     type_keys(&mut h, "99k3G");
-    assert_eq!(selected_path(&h), LONG_NAME);
+    assert_eq!(list_row(&h), "+src/app/");
     // h closes the folder around the file, then the one around that.
-    type_keys(&mut h, "Gkk");
-    assert_eq!(selected_path(&h), "src/app/main.rs");
+    type_keys(&mut h, "G4k");
+    assert_eq!(list_row(&h), "src/app/");
+    type_keys(&mut h, "j");
+    assert_eq!(list_row(&h), "src/app/main.rs");
     type_keys(&mut h, "h");
-    // The closed folder is one step, and cannot be staged by accident.
-    type_keys(&mut h, "s<Space>");
-    assert_eq!(staging(&h), 0);
+    assert_eq!(list_row(&h), "src/app/");
     type_keys(&mut h, "jk");
-    assert_eq!(selected_path(&h), "src/app/main.rs");
+    assert_eq!(list_row(&h), "src/app/");
     type_keys(&mut h, "hj");
-    assert_eq!(selected_path(&h), "README.md", "all of src is closed");
+    assert_eq!(list_row(&h), "README.md", "all of src is closed");
     type_keys(&mut h, "k");
-    assert_eq!(selected_path(&h), "src/app/main.rs");
+    assert_eq!(list_row(&h), "src/");
     // Nothing further out to close.
     type_keys(&mut h, "hh");
-    // l opens one level at a time, then goes into the diff.
-    type_keys(&mut h, "l");
-    assert_eq!(pane(&h), Pane::Files);
-    type_keys(&mut h, "l");
-    assert_eq!(pane(&h), Pane::Files);
+    assert_eq!(list_row(&h), "src/");
+    // l opens a folder, then goes into it, and from a file into the diff.
+    for row in ["src/", "src/app/", "src/app/", "src/app/main.rs"] {
+        type_keys(&mut h, "l");
+        assert_eq!(list_row(&h), row);
+        assert_eq!(pane(&h), Pane::Files);
+    }
     type_keys(&mut h, "l");
     assert_eq!(pane(&h), Pane::Diff);
     assert_eq!(selected_path(&h), "src/app/main.rs");
@@ -946,10 +941,10 @@ fn enter_stages_in_the_file_list_only() {
     assert_eq!(staging(&h), 0);
     type_keys(&mut h, "<Enter>");
     assert_eq!(staging(&h), 1);
-    // Nor does it act on a file in a closed folder.
+    // On a closed folder, it stages the folder and not just the file shown.
     let mut h = harness(working_tree(), SIZES[0]);
-    type_keys(&mut h, "h<Enter>");
-    assert_eq!(staging(&h), 0);
+    type_keys(&mut h, "hh<Enter>");
+    assert_eq!(staged_paths(&h).len(), 2);
 }
 
 #[test]
@@ -1606,7 +1601,7 @@ fn text_typed_before_escape_never_runs_as_commands() {
 fn staging_keys_leave_hidden_files_alone() {
     // In a closed folder.
     let mut h = harness(working_tree(), SIZES[0]);
-    type_keys(&mut h, "hxs");
+    type_keys(&mut h, "hx");
     assert_eq!(staging(&h), 0);
     // Tab stays within the filter, here without another section.
     let mut h = harness(working_tree(), SIZES[0]);
@@ -1783,4 +1778,268 @@ fn snapshots() {
         results.extend_harness(&mut harness);
     }
     results.unwrap();
+}
+
+/// The row the cursor of the file list is on: folders end in a slash, and
+/// staged ones start with a plus.
+fn list_row(h: &Harness<'_, Scene>) -> String {
+    match h.state().viewer.list_cursor(&h.ctx) {
+        Some(sidebar::ListRow::Folder((staged, path))) => {
+            format!("{}{}/", if staged { "+" } else { "" }, path.display())
+        }
+        Some(sidebar::ListRow::File(_)) => selected_path(h),
+        None => String::new(),
+    }
+}
+
+const NESTED: &str = "src/ui/widgets/deeply/nested/folder/structure/";
+
+#[test]
+fn the_list_cursor_stops_on_folders() {
+    let rows = [
+        "+docs/".to_owned(),
+        "+docs/guide.md".into(),
+        "+src/app/".into(),
+        "+src/app/main.rs".into(),
+        "assets/".into(),
+        LONG_NAME.into(),
+        "old/".into(),
+        "old/removed.txt".into(),
+        "src/".into(),
+        "src/app/".into(),
+        "src/app/main.rs".into(),
+        NESTED.into(),
+        format!("{NESTED}component_view.rs"),
+        "README.md".into(),
+    ];
+    for (down, up) in [("j", "k"), ("<ArrowDown>", "<ArrowUp>")] {
+        let mut h = harness(working_tree(), SIZES[0]);
+        type_keys(&mut h, "gg");
+        for row in &rows {
+            assert_eq!(&list_row(&h), row);
+            type_keys(&mut h, down);
+        }
+        // Nothing beyond the last row, nor beyond the first one.
+        for row in rows.iter().rev() {
+            assert_eq!(&list_row(&h), row);
+            type_keys(&mut h, up);
+        }
+        assert_eq!(list_row(&h), rows[0]);
+        type_keys(&mut h, "4j");
+        assert_eq!(list_row(&h), rows[4]);
+        // The diff keeps showing the file passed last.
+        assert_eq!(selected_path(&h), "+docs/guide.md");
+        type_keys(&mut h, "G");
+        assert_eq!(list_row(&h), "README.md");
+        assert_eq!(staging(&h), 0);
+    }
+    // J and K pass over folders, and so do the arrows in the diff.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "ggJ");
+    assert_eq!(list_row(&h), "+docs/guide.md");
+    type_keys(&mut h, "J");
+    assert_eq!(list_row(&h), "+src/app/main.rs");
+    type_keys(&mut h, "jK");
+    assert_eq!(list_row(&h), "+src/app/main.rs");
+    type_keys(&mut h, "^wh<ArrowDown>");
+    assert_eq!(selected_path(&h), LONG_NAME);
+    // A flat list has no folders.
+    h.state_mut().viewer.settings.flat_list = true;
+    type_keys(&mut h, "^wlggj");
+    assert_eq!(list_row(&h), "+src/app/main.rs");
+}
+
+#[test]
+fn tab_folds_the_folder_under_the_cursor() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "kk");
+    assert_eq!(list_row(&h), "src/");
+    type_keys(&mut h, "<Tab>j");
+    assert_eq!(list_row(&h), "README.md", "all of src is closed");
+    type_keys(&mut h, "k");
+    assert_eq!(list_row(&h), "src/");
+    type_keys(&mut h, "<Tab>j");
+    assert_eq!(list_row(&h), "src/app/");
+    assert!(h.ctx.memory(|m| m.focused()).is_none());
+    // Folding around the cursor from the outside takes it along.
+    type_keys(&mut h, "<Tab>");
+    assert_eq!(list_row(&h), "src/app/");
+    type_keys(&mut h, "h");
+    assert_eq!(list_row(&h), "src/");
+    type_keys(&mut h, "lllll");
+    assert_eq!(list_row(&h), "src/app/main.rs");
+    assert_eq!(pane(&h), Pane::Diff);
+    // On a file, it goes to the other section as before.
+    type_keys(&mut h, "^wl<Tab>");
+    assert_eq!(list_row(&h), "+docs/guide.md");
+    // Matching folders stay open while filtering.
+    type_keys(&mut h, "/nested<Enter>k<Tab>");
+    assert_eq!(list_row(&h), NESTED);
+    assert!(
+        h.query_by_label("Folders stay open while filtering")
+            .is_some()
+    );
+    assert_eq!(staging(&h), 0);
+}
+
+fn staged_paths(h: &Harness<'_, Scene>) -> Vec<String> {
+    let requests = h.state().requests.try_iter();
+    let mut paths: Vec<_> = requests
+        .filter_map(|request| match request {
+            Request::ToggleStaging(_, _, files) => Some(files),
+            _ => None,
+        })
+        .flatten()
+        .map(|file| file.path.display().to_string())
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn enter_stages_the_folder_under_the_cursor() {
+    let nested = format!("{NESTED}component_view.rs");
+    for key in ["<Enter>", "<Space>", "s"] {
+        let mut h = harness(working_tree(), SIZES[0]);
+        type_keys(&mut h, &format!("kk{key}{key}"));
+        assert_eq!(staged_paths(&h), ["src/app/main.rs", nested.as_str()]);
+        // On to the row after everything in it.
+        let viewer = &h.state().viewer;
+        assert_eq!(viewer.folder_after, Some(None));
+        assert_eq!(viewer.advance_to, Some(("README.md".into(), false)));
+    }
+    // To the next folder, while the diff stays on the file shown.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "gg4j<Enter>");
+    assert_eq!(staged_paths(&h), [LONG_NAME]);
+    let viewer = &mut h.state_mut().viewer;
+    assert_eq!(viewer.folder_after, Some(Some((false, "old".into()))));
+    let file = viewer.comparison.as_ref().unwrap().files[4].clone();
+    viewer.accept(Event::Staging(viewer.generation, file, Ok(())));
+    assert_eq!(viewer.follow_file, Some(("src/app/main.rs".into(), false)));
+    // Only what the filter shows, and never a change of the hidden diff.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "/main<Enter>gg2jx");
+    assert_eq!(list_row(&h), "src/");
+    assert_eq!(staging(&h), 0);
+    type_keys(&mut h, "<Enter>");
+    assert_eq!(staged_paths(&h), ["src/app/main.rs"]);
+    // In the diff, the keys act on its file whatever the list is on.
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "kk^wh<Space>");
+    assert_eq!(staged_paths(&h), ["src/app/main.rs"]);
+}
+
+#[test]
+fn clicking_a_folder_puts_the_cursor_on_it() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    let id = |path: &str| {
+        let repo = std::path::PathBuf::from(REPO);
+        egui::Id::new(("sidebar_dir", &repo, false, std::path::Path::new(path))).with("row")
+    };
+    let at = h.ctx.read_response(id("old")).unwrap().rect.center();
+    click(&mut h, at, 1);
+    h.step();
+    assert_eq!(list_row(&h), "old/");
+    assert_eq!(selected_path(&h), "src/app/main.rs");
+    // And back on the file shown, although the selection does not change.
+    let row = ("sidebar_file", REPO, false, "src/app/main.rs");
+    let row = egui::Id::new((
+        row.0,
+        &std::path::PathBuf::from(row.1),
+        row.2,
+        &std::path::PathBuf::from(row.3),
+    ));
+    let at = h.ctx.read_response(row).unwrap().rect.center();
+    click(&mut h, at, 1);
+    h.step();
+    assert_eq!(list_row(&h), "src/app/main.rs");
+}
+
+/// Take over a refresh in which `moved` files are in the other section.
+fn refresh_with(h: &mut Harness<'_, Scene>, moved: &[&str]) {
+    let viewer = &mut h.state_mut().viewer;
+    let mut c = (**viewer.comparison.as_ref().unwrap()).clone();
+    for file in &mut c.files {
+        if moved.contains(&file.path.to_str().unwrap()) && !file.staged {
+            file.staged = true;
+        }
+    }
+    let first = (0..c.files.len()).find(|&i| moved.contains(&c.files[i].path.to_str().unwrap()));
+    let file = c.files[first.unwrap()].clone();
+    let before = differ::git::ChangedFile {
+        staged: false,
+        ..file
+    };
+    viewer.accept(Event::Staging(viewer.generation, before, Ok(())));
+    let selected = viewer.selected_key();
+    let index = viewer
+        .advance_to
+        .as_ref()
+        .and_then(|key| find_exact(&c, key))
+        .or_else(|| find_file(&c, viewer.follow_file.as_ref()?));
+    let diff = Prepared::new(FileDiff {
+        rows: Vec::new(),
+        summary: None,
+    });
+    let result = RefreshResult {
+        comparison: Arc::new(c),
+        selected: index.map(|index| (index, Arc::new(diff))),
+        refs: Default::default(),
+        snapshot: Default::default(),
+        history: None,
+        branches_on_history_error: None,
+    };
+    viewer.accept(Event::Refreshed(viewer.generation, selected, Ok(result)));
+    h.run_steps(2);
+}
+
+#[test]
+fn staging_folders_one_after_the_other() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    type_keys(&mut h, "gg4j<Enter>");
+    assert_eq!(staged_paths(&h), [LONG_NAME]);
+    refresh_with(&mut h, &[LONG_NAME]);
+    assert_eq!(list_row(&h), "old/", "on to the next folder");
+    assert_eq!(selected_path(&h), "src/app/main.rs", "the diff stays");
+    type_keys(&mut h, "<Enter>");
+    assert_eq!(staged_paths(&h), ["old/removed.txt"]);
+    refresh_with(&mut h, &["old/removed.txt"]);
+    assert_eq!(list_row(&h), "src/");
+    type_keys(&mut h, "<Enter>");
+    let nested = format!("{NESTED}component_view.rs");
+    assert_eq!(staged_paths(&h), ["src/app/main.rs", nested.as_str()]);
+    refresh_with(&mut h, &["src/app/main.rs", &nested]);
+    assert_eq!(list_row(&h), "README.md");
+}
+
+#[test]
+fn the_last_folder_of_a_section_is_not_toggled_back_by_accident() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    // Leave only src in Unstaged, and close the folder it goes to in Staged.
+    let others = [LONG_NAME, "old/removed.txt", "README.md"];
+    let viewer = &mut h.state_mut().viewer;
+    let mut c = (**viewer.comparison.as_ref().unwrap()).clone();
+    c.files
+        .retain(|f| f.staged || !others.contains(&f.path.to_str().unwrap()));
+    c.files.retain(|f| !f.staged || f.path.starts_with("docs"));
+    viewer.tree = Tree::new(&c, false);
+    viewer.staged_tree = Tree::new(&c, true);
+    viewer.selected = find_file(&c, &("src/app/main.rs".into(), false));
+    let id = egui::Id::new(("sidebar_dir", &c.repo, true, std::path::Path::new("src")));
+    viewer.comparison = Some(Arc::new(c));
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(&h.ctx, id, true);
+    state.set_open(false);
+    state.store(&h.ctx);
+    type_keys(&mut h, "kk<Enter>");
+    let nested = format!("{NESTED}component_view.rs");
+    let both = ["src/app/main.rs", nested.as_str()];
+    assert_eq!(staged_paths(&h), both);
+    refresh_with(&mut h, &both);
+    assert_eq!(list_row(&h), "+src/");
+    type_keys(&mut h, "<Enter>");
+    assert_eq!(staging(&h), 0, "only a warning");
+    type_keys(&mut h, "<Enter>");
+    assert_eq!(staged_paths(&h), both);
 }

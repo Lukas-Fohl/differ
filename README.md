@@ -64,11 +64,12 @@ Select a changed file in the collapsible tree. Working-tree files are grouped in
   | --- | --- |
   | **Ctrl+W** then **h** / **l** / **w** | Focus the diff / the file list / the other one (Ctrl may stay held; any other key, Esc or 5 seconds cancels) |
   | **File list** | |
-  | **j** / **k** | Next / previous file |
-  | **gg** / **G** | First / last file |
-  | **h** | Close the folder around the file, then the one around that |
-  | **l** | Open a closed folder, else go to the diff |
-  | **Enter** | Stage / unstage the file, like **Space** |
+  | **j** / **k** or **↓** / **↑** | Next / previous row, folders included. On a folder, the diff keeps showing the last file |
+  | **gg** / **G** | First / last row |
+  | **Tab** | On a folder: fold / unfold it |
+  | **Enter**, **Space** or **s** | Stage / unstage the file, or everything listed in the folder, then go on to the next row |
+  | **h** | Close the folder the cursor is on or in, then the one around that |
+  | **l** | Open a closed folder, go into an open one, and from a file to the diff |
   | **Diff** | |
   | **j** / **k** | Line down / up |
   | **h** / **l**, **0** / **$** | Scroll sideways, to the start / end of the line |
@@ -83,8 +84,8 @@ Select a changed file in the collapsible tree. Working-tree files are grouped in
   | **n** / **p**, **]c** / **[c**, **Alt+J** / **Alt+K** or **Alt+↓** / **Alt+↑** | Next / previous change |
   | **Ctrl+D** / **Ctrl+U**, **Page Down** / **Page Up** | Half a page / a page down / up |
   | **Ctrl+E** / **Ctrl+Y** | Scroll by a line |
-  | **↓** / **↑** or **J** / **K** | Next / previous file |
-  | **Tab** | Other section (Staged, Unstaged) |
+  | **J** / **K**, in the diff also **↓** / **↑** | Next / previous file, passing over folders |
+  | **Tab** | Other section (Staged, Unstaged), unless the cursor is on a folder in the list |
   | **Space** or **s** | Stage / unstage the file, then select the next one in the section |
   | **x** | Stage / unstage the change under the cursor, then go to the next one. After the last one of all, the first press only warns that the next would undo it |
   | **c** / **o** | Copy the change as a patch / open the file in your editor there |

@@ -199,7 +199,240 @@ fn folders_above(tree: &Tree, path: &Path) -> Vec<PathBuf> {
     folders
 }
 
+/// A folder row: whether it is in the Staged section, and its path.
+pub type FolderKey = (bool, PathBuf);
+
+/// A row the cursor of the file list can be on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListRow {
+    Folder(FolderKey),
+    File(usize),
+}
+
+/// The folder rows above the folder row at `path`, and that row itself.
+/// `None` if there is no such row, e.g. as it is part of a compacted one.
+fn folders_to(tree: &Tree, path: &Path) -> Option<Vec<PathBuf>> {
+    let folders = folders_above(tree, &path.join("file"));
+    (folders.last().map(PathBuf::as_path) == Some(path)).then_some(folders)
+}
+
 impl Viewer {
+    fn section_tree(&self, staged: bool) -> &Tree {
+        if staged {
+            &self.staged_tree
+        } else {
+            &self.tree
+        }
+    }
+
+    fn filtering(&self) -> bool {
+        !self.file_filter.trim().is_empty()
+    }
+
+    /// The row the cursor of the file list is on. A closed folder stands in
+    /// for what is inside; a closed section is reported as the selected file.
+    pub fn list_cursor(&self, ctx: &egui::Context) -> Option<ListRow> {
+        let c = self.comparison.as_ref()?;
+        let folders = !self.settings.flat_list;
+        let open = |staged: bool, path: Option<&Path>| {
+            open_state(ctx, open_state_id(c, staged, path)).is_open()
+        };
+        if let Some((staged, path)) = &self.folder
+            && folders
+            && self.vim.pane == Pane::Files
+            && (!c.working_tree || open(*staged, None))
+            && let Some(rows) = folders_to(self.section_tree(*staged), path)
+        {
+            let shown = if self.filtering() {
+                (!self.folder_files(*staged, path).is_empty()).then_some(path)
+            } else {
+                let closed = rows.iter().find(|row| !open(*staged, Some(row)));
+                Some(closed.unwrap_or(path))
+            };
+            if let Some(path) = shown {
+                return Some(ListRow::Folder((*staged, path.clone())));
+            }
+        }
+        let index = self.selected?;
+        let file = c.files.get(index)?;
+        if folders && !self.filtering() && (!c.working_tree || open(file.staged, None)) {
+            let rows = folders_above(self.section_tree(file.staged), &file.path);
+            let closed = rows.into_iter().find(|row| !open(file.staged, Some(row)));
+            if let Some(path) = closed {
+                return Some(ListRow::Folder((file.staged, path)));
+            }
+        }
+        Some(ListRow::File(index))
+    }
+
+    /// Every row the cursor of the file list steps through, top to bottom. A
+    /// closed section counts as the selected or first file in it.
+    pub fn list_rows(&self, ctx: &egui::Context) -> Vec<ListRow> {
+        let mut rows = Vec::new();
+        let Some(c) = &self.comparison else {
+            return rows;
+        };
+        let visible = filter_visibility(c, &self.file_filter);
+        let sections: &[bool] = if c.working_tree {
+            &[true, false]
+        } else {
+            &[false]
+        };
+        for &staged in sections {
+            let tree = self.section_tree(staged);
+            if c.working_tree && !open_state(ctx, open_state_id(c, staged, None)).is_open() {
+                let files = tree.visible_indices(&visible);
+                let selected = self.selected.filter(|index| files.contains(index));
+                rows.extend(selected.or(files.first().copied()).map(ListRow::File));
+            } else if self.settings.flat_list {
+                rows.extend(flat_order(c, tree, &visible).into_iter().map(ListRow::File));
+            } else {
+                self.tree_rows(ctx, c, &visible, staged, tree, Path::new(""), &mut rows);
+            }
+        }
+        rows
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tree_rows(
+        &self,
+        ctx: &egui::Context,
+        c: &Comparison,
+        visible: &[bool],
+        staged: bool,
+        tree: &Tree,
+        prefix: &Path,
+        rows: &mut Vec<ListRow>,
+    ) {
+        for (name, child) in &tree.directories {
+            let (names, child) = compact(name, child);
+            if !child.any_visible(visible) {
+                continue;
+            }
+            let path = names.iter().fold(prefix.to_path_buf(), |p, n| p.join(n));
+            rows.push(ListRow::Folder((staged, path.clone())));
+            if self.filtering() || open_state(ctx, open_state_id(c, staged, Some(&path))).is_open()
+            {
+                self.tree_rows(ctx, c, visible, staged, child, &path, rows);
+            }
+        }
+        let files = tree.files.iter().map(|(_, index)| *index);
+        rows.extend(files.filter(|&index| visible[index]).map(ListRow::File));
+    }
+
+    /// The files listed beneath a folder, which are those staged with it.
+    pub fn folder_files(&self, staged: bool, path: &Path) -> Vec<usize> {
+        let Some(c) = &self.comparison else {
+            return Vec::new();
+        };
+        let tree = path
+            .components()
+            .try_fold(self.section_tree(staged), |tree, part| {
+                tree.directories.get(part.as_os_str())
+            });
+        tree.map_or_else(Vec::new, |tree| {
+            tree.visible_indices(&filter_visibility(c, &self.file_filter))
+        })
+    }
+
+    /// Put the cursor of the file list on a folder. The diff stays as it is.
+    pub fn select_folder(&mut self, ctx: &egui::Context, folder: FolderKey) {
+        self.folder = Some(folder);
+        self.folder_after = None;
+        crate::keys::reveal_this_frame(ctx);
+    }
+
+    /// Fold or unfold a folder. Returns false if it stays open for the filter.
+    pub fn toggle_folder(&mut self, ctx: &egui::Context, folder: FolderKey) -> bool {
+        if self.filtering() {
+            return false;
+        }
+        if let Some(c) = &self.comparison {
+            let id = open_state_id(c, folder.0, Some(&folder.1));
+            set_open(ctx, id, !open_state(ctx, id).is_open());
+            self.select_folder(ctx, folder);
+        }
+        true
+    }
+
+    pub fn folder_is_open(&self, ctx: &egui::Context, (staged, path): &FolderKey) -> bool {
+        self.filtering()
+            || self
+                .comparison
+                .as_ref()
+                .is_some_and(|c| open_state(ctx, open_state_id(c, *staged, Some(path))).is_open())
+    }
+
+    /// Stage or unstage what is listed beneath a folder. The cursor then goes
+    /// to the row after it in the section, or else to the one before.
+    pub fn stage_folder(&mut self, ctx: &egui::Context, (staged, path): &FolderKey) {
+        let Some(c) = self.comparison.clone().filter(|c| c.working_tree) else {
+            return;
+        };
+        let files = self.folder_files(*staged, path);
+        if files.iter().any(|&index| c.files[index].status == "U") {
+            self.toasts
+                .info("Resolve the merge conflicts in this folder first");
+            return;
+        }
+        if self.staging_in_progress() {
+            return;
+        }
+        if self
+            .vim
+            .last_staged
+            .take()
+            .is_some_and(|(_, from)| from != *staged)
+        {
+            // The cursor followed the last ones to the other section, where
+            // the same key would undo what it just did.
+            self.toasts.info(if *staged {
+                "Those were the last ones. Press again to unstage this folder"
+            } else {
+                "Those were the last ones. Press again to stage this folder"
+            });
+            return;
+        }
+        let remains = |row: &ListRow| match row {
+            ListRow::File(index) => c.files[*index].staged == *staged && !files.contains(index),
+            ListRow::Folder((section, other)) => {
+                section == staged
+                    && !self
+                        .folder_files(*section, other)
+                        .iter()
+                        .all(|index| files.contains(index))
+            }
+        };
+        let rows = self.list_rows(ctx);
+        let here = ListRow::Folder((*staged, path.clone()));
+        let at = rows.iter().position(|row| *row == here).unwrap_or(0);
+        let next = rows[at..].iter().find(|row| remains(row));
+        let next = next.or_else(|| rows[..at].iter().rev().find(|row| remains(row)));
+        let next = next.cloned();
+        self.toggle_staging(&files);
+        if !self.staging_pending {
+            return;
+        }
+        if self.selected.is_some_and(|index| !files.contains(&index)) {
+            // Keep showing this file instead of following a staged one.
+            self.moved_on = true;
+        }
+        self.folder_after = Some(match next {
+            Some(ListRow::Folder(folder)) => Some(folder),
+            Some(ListRow::File(index)) => {
+                self.advance_to = Some(crate::file_key(&c.files[index]));
+                None
+            }
+            None => {
+                // The cursor ends up in the other section, where the same key
+                // would undo this: warn once.
+                let selected = self.selected.and_then(|index| c.files.get(index));
+                self.vim.last_staged = selected.map(|file| (file.path.clone(), *staged));
+                None
+            }
+        });
+    }
+
     /// The open-state ids of the rows a file is nested in, outermost first:
     /// its section, then its folders. Only those the sidebar shows as such.
     fn rows_above(&self, index: usize) -> Vec<egui::Id> {
@@ -277,21 +510,31 @@ impl Viewer {
         order.iter().position(|&index| Some(index) == self.selected)
     }
 
-    /// Close the folder around the selection; if that is closed, the next one out.
-    pub fn close_folder(&self, ctx: &egui::Context) {
-        let Some(index) = self.selected else {
+    /// Close the folder the cursor is on or in; if that is closed, the next one
+    /// out. The cursor goes to it.
+    pub fn close_folder(&mut self, ctx: &egui::Context) {
+        if self.filtering() || self.settings.flat_list {
             return;
+        }
+        let (staged, folders) = match (self.list_cursor(ctx), &self.comparison) {
+            (Some(ListRow::Folder((staged, path))), _) => {
+                (staged, folders_to(self.section_tree(staged), &path))
+            }
+            (Some(ListRow::File(index)), Some(c)) => {
+                let file = &c.files[index];
+                let tree = self.section_tree(file.staged);
+                (file.staged, Some(folders_above(tree, &file.path)))
+            }
+            _ => return,
         };
-        let sections = usize::from(self.comparison.as_ref().is_some_and(|c| c.working_tree));
-        let rows = self.rows_above(index);
-        let open = rows
-            .iter()
-            .position(|&id| !open_state(ctx, id).is_open())
-            .unwrap_or(rows.len());
-        // Sections stay open: closing one would hide everything in it.
-        if open > sections {
-            set_open(ctx, rows[open - 1], false);
-            crate::keys::reveal_this_frame(ctx);
+        let open = |path: &PathBuf| self.folder_is_open(ctx, &(staged, path.clone()));
+        let folder = folders
+            .unwrap_or_default()
+            .into_iter()
+            .take_while(open)
+            .last();
+        if let Some(path) = folder {
+            self.toggle_folder(ctx, (staged, path));
         }
     }
 
@@ -371,6 +614,8 @@ struct Output {
     toggle: Option<Vec<usize>>,
     open: Option<usize>,
     copy_patch: Option<usize>,
+    /// The row clicked.
+    clicked: Option<ListRow>,
     error: Option<String>,
 }
 
@@ -388,9 +633,15 @@ struct Context<'a> {
     right_edge: f32,
     /// Whether the keyboard acts on the file list.
     focused: bool,
+    /// The row its cursor is on.
+    cursor: Option<&'a ListRow>,
 }
 
 impl Context<'_> {
+    fn on_folder(&self) -> bool {
+        matches!(self.cursor, Some(ListRow::Folder(_)))
+    }
+
     /// Whether the closed row over `indices` stands in for the selected file.
     fn holds_selection(&self, out: &Output, open: bool, indices: &[usize]) -> bool {
         !open && out.selected.is_some_and(|index| indices.contains(&index))
@@ -458,7 +709,9 @@ struct Row<'a> {
     marker: Option<&'static str>,
     totals: Totals,
     selected: bool,
-    /// Whether the keyboard acts on the file list.
+    /// Whether the cursor of the file list is on it.
+    cursor: bool,
+    /// Whether the keyboard acts on this row.
     focused: bool,
     /// Show the staging button even when the row is not hovered.
     pin_button: bool,
@@ -590,7 +843,7 @@ fn row(ui: &mut egui::Ui, id: egui::Id, right_edge: f32, spec: Row<'_>) -> RowRe
     let text = painter.layout_job(job);
     let (_, rect) = ui.allocate_space(egui::vec2(width, height));
     let response = ui.interact(rect, id, egui::Sense::click());
-    crate::keys::reveal_if_requested(&response, spec.selected);
+    crate::keys::reveal_if_requested(&response, spec.cursor);
     let pointer_inside = ui.rect_contains_pointer(rect);
     let visuals = ui.visuals();
     // Fills reach across the pane, whatever the indentation.
@@ -879,7 +1132,8 @@ fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, na
             marker: partial.then_some("◐"),
             totals: totals(cx.c, [index]),
             selected,
-            focused: cx.focused,
+            cursor: selected && !cx.on_folder(),
+            focused: cx.focused && !cx.on_folder(),
             pin_button: false,
             dim: false,
             button: button.clone(),
@@ -910,6 +1164,7 @@ fn show_file(ui: &mut egui::Ui, cx: &Context, out: &mut Output, index: usize, na
     });
     if row.clicked() {
         out.selected = Some(index);
+        out.clicked = Some(ListRow::File(index));
     }
     if row.double_clicked() && button.as_ref().is_some_and(|b| b.disabled.is_none()) {
         out.toggle = Some(vec![index]);
@@ -950,7 +1205,9 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
         };
         // An open folder never stands in for the selection.
         let open = cx.filtering || state.is_open();
-        let selected = !open && cx.holds_selection(out, open, &child.file_indices());
+        let cursor = matches!(cx.cursor, Some(ListRow::Folder((staged, at)))
+            if *staged == cx.staged && *at == path);
+        let selected = cursor || cx.holds_selection(out, open, &child.file_indices());
         if !selected && skip_row(ui, cx.right_edge) {
             if cx.filtering {
                 ui.indent(id, |ui| show_tree(ui, cx, out, child, &path));
@@ -984,7 +1241,8 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
                 marker: None,
                 totals: totals(cx.c, indices.iter().copied()),
                 selected,
-                focused: cx.focused,
+                cursor,
+                focused: cx.focused && cursor,
                 pin_button: false,
                 dim: false,
                 button: button.clone(),
@@ -1007,6 +1265,9 @@ fn show_tree(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree, pre
         });
         if response.caret_clicked {
             state.toggle(ui);
+        }
+        if header.clicked() {
+            out.clicked = Some(ListRow::Folder((cx.staged, path.clone())));
         }
         if header.double_clicked() && button.as_ref().is_some_and(|b| b.disabled.is_none()) {
             out.toggle = Some(indices.clone());
@@ -1101,6 +1362,7 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
     if !cx.staged {
         ui.add_space(8.0);
     }
+    let holds_selection = cx.holds_selection(out, state.is_open(), &indices);
     let response = row(
         ui,
         id.with("row"),
@@ -1116,8 +1378,9 @@ fn show_section(ui: &mut egui::Ui, cx: &Context, out: &mut Output, tree: &Tree) 
             text,
             marker: None,
             totals: totals(cx.c, indices.iter().copied()),
-            selected: cx.holds_selection(out, state.is_open(), &indices),
-            focused: cx.focused,
+            selected: holds_selection,
+            cursor: holds_selection && !cx.on_folder(),
+            focused: cx.focused && !cx.on_folder(),
             pin_button: true,
             dim: empty,
             button: button.clone(),
@@ -1219,6 +1482,7 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
     if filter_entered {
         // Back to the list, on a file that is in it.
         viewer.vim.pane = Pane::Files;
+        viewer.folder = None;
         if viewer.selected.is_none_or(|index| !visible[index]) {
             if let Some(&first) = viewer.sidebar_order().first() {
                 viewer.user_select(first);
@@ -1234,6 +1498,7 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
     } else {
         None
     };
+    let cursor = viewer.list_cursor(ui.ctx());
     let mut out = Output {
         selected: viewer.selected,
         ..Default::default()
@@ -1252,6 +1517,7 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
                 disabled,
                 right_edge,
                 focused: viewer.vim.pane == Pane::Files,
+                cursor: cursor.as_ref(),
             };
             if c.working_tree {
                 show_section(ui, &base(true), &mut out, &viewer.staged_tree);
@@ -1276,10 +1542,15 @@ pub fn panel(ui: &mut egui::Ui, viewer: &mut Viewer, c: &Comparison) {
     if let Some(indices) = out.toggle {
         viewer.toggle_staging(&indices);
     }
-    if let Some(index) = out.selected.filter(|_| viewer.selected != out.selected) {
-        viewer.user_select(index);
-        ui.ctx().request_repaint();
+    match out.clicked {
+        Some(ListRow::File(index)) => viewer.user_select(index),
+        Some(ListRow::Folder(folder)) => {
+            viewer.folder = Some(folder);
+            viewer.folder_after = None;
+        }
+        None => return,
     }
+    ui.ctx().request_repaint();
 }
 
 #[cfg(test)]

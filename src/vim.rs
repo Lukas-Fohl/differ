@@ -1,6 +1,7 @@
 //! Keyboard shortcuts: Vim-style panes, prefixes and counts, the other
 //! shortcuts, and the overlay listing them all.
 
+use crate::sidebar::{FolderKey, ListRow};
 use crate::{
     FileKey, HunkAction, Viewer, adjust_code_zoom, current_scroll_key,
     cursor::{Motion, Place, Sideways},
@@ -458,7 +459,7 @@ fn after_prefix(
         }
         _ if press.ctrl => {}
         (Prefix::G, Key::G) if !press.shift => match viewer.vim.pane {
-            Pane::Files => nth_file(ctx, viewer, times as usize),
+            Pane::Files => nth_row(ctx, viewer, times as usize),
             Pane::Diff => {
                 let line = count.map(|n| n as usize);
                 viewer.motions.push(Motion::Top(line));
@@ -467,6 +468,11 @@ fn after_prefix(
         (Prefix::Z, Key::Z) => viewer.motions.push(Motion::Place(Place::Center)),
         (Prefix::Z, Key::T) => viewer.motions.push(Motion::Place(Place::Top)),
         (Prefix::Z, Key::B) => viewer.motions.push(Motion::Place(Place::Bottom)),
+        (Prefix::Z, Key::A) if !press.shift && viewer.vim.pane == Pane::Files => {
+            if let Some(ListRow::Folder(folder)) = viewer.list_cursor(ctx) {
+                toggle_folder(ctx, viewer, folder);
+            }
+        }
         (Prefix::Z, Key::O | Key::A) if !press.shift => unfold(ctx, viewer),
         (Prefix::Z, Key::R) if press.shift => viewer.settings.full = true,
         (Prefix::Z, Key::M) if press.shift => viewer.settings.full = false,
@@ -491,15 +497,68 @@ fn focus(ctx: &egui::Context, viewer: &mut Viewer, pane: Pane) {
 /// Open the closed folder holding the selection, or the fold under the cursor.
 fn unfold(ctx: &egui::Context, viewer: &mut Viewer) {
     match viewer.vim.pane {
-        Pane::Files => {
-            viewer.open_closed_folder(ctx);
-        }
+        Pane::Files => match viewer.list_cursor(ctx) {
+            Some(ListRow::Folder(folder)) => {
+                if !viewer.folder_is_open(ctx, &folder) {
+                    toggle_folder(ctx, viewer, folder);
+                }
+            }
+            _ => _ = viewer.open_closed_folder(ctx),
+        },
         Pane::Diff => viewer.unfold = true,
     }
 }
 
+fn toggle_folder(ctx: &egui::Context, viewer: &mut Viewer, folder: FolderKey) {
+    if !viewer.toggle_folder(ctx, folder) {
+        viewer.toasts.info("Folders stay open while filtering");
+    }
+}
+
+fn go_to(ctx: &egui::Context, viewer: &mut Viewer, row: Option<ListRow>) {
+    match row {
+        Some(ListRow::File(index)) => select(ctx, viewer, Some(index)),
+        Some(ListRow::Folder(folder)) => viewer.select_folder(ctx, folder),
+        None => {}
+    }
+}
+
+/// Move the cursor of the file list, over folders as well as files.
+fn step_rows(ctx: &egui::Context, viewer: &mut Viewer, times: i64) {
+    let rows = viewer.list_rows(ctx);
+    let cursor = viewer.list_cursor(ctx);
+    let position = cursor.and_then(|cursor| rows.iter().position(|row| *row == cursor));
+    let last = rows.len().saturating_sub(1) as i64;
+    let next = match position {
+        Some(position) => position as i64 + times,
+        None if times > 0 => times - 1,
+        None => last + times + 1,
+    };
+    let next = next.clamp(0, last) as usize;
+    if position != Some(next) {
+        go_to(ctx, viewer, rows.get(next).cloned());
+    }
+}
+
+/// Move from file to file, passing over open folders.
 fn step_files(ctx: &egui::Context, viewer: &mut Viewer, times: i64) {
     let mut order = viewer.keyboard_order(ctx);
+    if let Some(ListRow::Folder((staged, path))) = viewer.list_cursor(ctx)
+        && viewer.folder.is_some()
+    {
+        // From a folder: down into it if it is open, else past it.
+        let files = viewer.folder_files(staged, &path);
+        let open = viewer.folder_is_open(ctx, &(staged, path));
+        if let Some(first) = order.iter().position(|index| files.contains(index)) {
+            let first = first as i64;
+            let next = first + times - i64::from(open && times > 0);
+            if next >= 0 {
+                let next = (next as usize).min(order.len() - 1);
+                select(ctx, viewer, Some(order[next]));
+            }
+        }
+        return;
+    }
     if times < 0 {
         order.reverse();
     }
@@ -518,11 +577,11 @@ fn step_files(ctx: &egui::Context, viewer: &mut Viewer, times: i64) {
     }
 }
 
-/// Select the `number`th row of the file list (from 1), or the last one.
-fn nth_file(ctx: &egui::Context, viewer: &mut Viewer, number: usize) {
-    let order = viewer.keyboard_order(ctx);
-    let index = number.clamp(1, order.len().max(1)) - 1;
-    select(ctx, viewer, order.get(index).copied());
+/// Go to the `number`th row of the file list (from 1), or the last one.
+fn nth_row(ctx: &egui::Context, viewer: &mut Viewer, number: usize) {
+    let rows = viewer.list_rows(ctx);
+    let index = number.clamp(1, rows.len().max(1)) - 1;
+    go_to(ctx, viewer, rows.get(index).cloned());
 }
 
 fn command(ctx: &egui::Context, viewer: &mut Viewer, count: Option<u32>, press: Press) -> bool {
@@ -570,14 +629,26 @@ fn command(ctx: &egui::Context, viewer: &mut Viewer, count: Option<u32>, press: 
         Token::Key(Key::PageDown) if plain => viewer.motions.push(Motion::Pages(times)),
         Token::Key(Key::PageUp) if plain => viewer.motions.push(Motion::Pages(-times)),
 
+        // The file list.
+        Token::Key(Key::ArrowDown) if plain && !diff => step_rows(ctx, viewer, times),
+        Token::Key(Key::ArrowUp) if plain && !diff => step_rows(ctx, viewer, -times),
+        Token::Key(Key::J) if plain && !shift && !diff => step_rows(ctx, viewer, times),
+        Token::Key(Key::K) if plain && !shift && !diff => step_rows(ctx, viewer, -times),
+
         // Files, from either pane.
         Token::Key(Key::ArrowDown) if plain => step_files(ctx, viewer, times),
         Token::Key(Key::ArrowUp) if plain => step_files(ctx, viewer, -times),
-        Token::Key(Key::J) if plain && (shift || !diff) => step_files(ctx, viewer, times),
-        Token::Key(Key::K) if plain && (shift || !diff) => step_files(ctx, viewer, -times),
-        Token::Key(Key::Tab) if plain && working_tree => {
+        Token::Key(Key::J) if plain && shift => step_files(ctx, viewer, times),
+        Token::Key(Key::K) if plain && shift => step_files(ctx, viewer, -times),
+        Token::Key(Key::Tab) if plain && (working_tree || !diff) => {
             // Keep egui from moving keyboard focus to the first widget.
             ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            if !diff && let Some(ListRow::Folder(folder)) = viewer.list_cursor(ctx) {
+                if !press.repeat {
+                    toggle_folder(ctx, viewer, folder);
+                }
+                return true;
+            }
             let next = viewer.comparison.as_ref().and_then(|c| {
                 keys::other_section_first(c, &viewer.sidebar_order(), viewer.selected)
             });
@@ -621,7 +692,7 @@ fn command(ctx: &egui::Context, viewer: &mut Viewer, count: Option<u32>, press: 
         Token::Key(Key::G) if plain && shift => match (diff, count) {
             (true, Some(line)) => viewer.motions.push(Motion::Top(Some(line as usize))),
             (true, None) => viewer.motions.push(Motion::Bottom),
-            (false, count) => nth_file(ctx, viewer, count.map_or(usize::MAX, |n| n as usize)),
+            (false, count) => nth_row(ctx, viewer, count.map_or(usize::MAX, |n| n as usize)),
         },
         Token::Key(Key::H) if plain && !shift => {
             if diff {
@@ -633,6 +704,12 @@ fn command(ctx: &egui::Context, viewer: &mut Viewer, count: Option<u32>, press: 
         Token::Key(Key::L) if plain && !shift => {
             if diff {
                 scroll_sideways(viewer, times);
+            } else if let Some(ListRow::Folder(folder)) = viewer.list_cursor(ctx) {
+                if viewer.folder_is_open(ctx, &folder) {
+                    step_rows(ctx, viewer, 1);
+                } else {
+                    toggle_folder(ctx, viewer, folder);
+                }
             } else if !viewer.open_closed_folder(ctx) && !press.repeat {
                 focus(ctx, viewer, Pane::Diff);
             }
@@ -740,8 +817,10 @@ fn may_stage(ctx: &egui::Context, viewer: &mut Viewer) -> bool {
     };
     // In the list, only what is highlighted there may be staged.
     let hidden = viewer.vim.pane == Pane::Files;
-    let reason = if hidden && viewer.in_closed_folder(ctx, index) {
-        "The selected file is in a closed folder: open it with l first"
+    let reason = if hidden && matches!(viewer.list_cursor(ctx), Some(ListRow::Folder(_))) {
+        "The list is on a folder: Enter stages all of it, l goes into it"
+    } else if hidden && viewer.in_closed_folder(ctx, index) {
+        "The selected file is in a closed section: open it with l first"
     } else if hidden && !viewer.sidebar_order().contains(&index) {
         "The filter hides the selected file"
     } else if let Some((path, staged)) = viewer.vim.last_staged.clone()
@@ -762,7 +841,15 @@ fn may_stage(ctx: &egui::Context, viewer: &mut Viewer) -> bool {
     false
 }
 
+/// Stage or unstage the file shown or, in the file list, the folder the cursor
+/// is on.
 fn stage_file(ctx: &egui::Context, viewer: &mut Viewer) {
+    if viewer.vim.pane == Pane::Files
+        && let Some(ListRow::Folder(folder)) = viewer.list_cursor(ctx)
+    {
+        viewer.stage_folder(ctx, &folder);
+        return;
+    }
     if !may_stage(ctx, viewer) {
         return;
     }
@@ -826,18 +913,19 @@ const SHORTCUTS: [&[Section]; 2] = [
         (
             "File list",
             &[
-                ("j / k", "Next / previous file"),
-                ("gg / G", "First / last file"),
-                ("h", "Close the folder"),
-                ("l", "Open the folder, or go to the diff"),
-                ("Enter", "Stage / unstage the file"),
+                ("j / k  or  ↓ / ↑", "Next / previous row"),
+                ("gg / G", "First / last row"),
+                ("Tab", "Fold / unfold the folder"),
+                ("Enter or Space", "Stage / unstage file or folder"),
+                ("h / l", "Close / open, l goes to the diff"),
             ],
         ),
         (
             "Files, from anywhere",
             &[
-                ("↓ / ↑  or  J / K", "Next / previous file"),
-                ("Tab", "Other section (Staged, Unstaged)"),
+                ("J / K", "Next / previous file"),
+                ("↓ / ↑", "The same, in the diff"),
+                ("Tab", "Other section, unless on a folder"),
                 ("Space or s", "Stage / unstage the file"),
                 ("/ or Ctrl+F", "Filter (Enter keeps, Esc clears)"),
                 ("Ctrl+Shift+C", "Copy the file's path"),

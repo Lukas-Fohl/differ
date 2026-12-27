@@ -466,6 +466,12 @@ struct Viewer {
     /// A key pressed on the current change block: stage, copy or open it.
     hunk_key: Option<HunkAction>,
     advance_to: Option<FileKey>,
+    /// The folder row the cursor of the file list is on, by section and path.
+    /// Otherwise it is on the selected file.
+    folder: Option<sidebar::FolderKey>,
+    /// Where that cursor goes once the folder being staged has left its
+    /// section: to another folder, or with `Some(None)` to the selected file.
+    folder_after: Option<Option<sidebar::FolderKey>>,
     toasts: toast::Toasts,
     /// Collapsed context the user revealed in Changes mode, per file.
     expansions: HashMap<egui::Id, Expansion>,
@@ -808,6 +814,8 @@ impl Viewer {
             code_height: 0.0,
             hunk_key: None,
             advance_to: None,
+            folder: None,
+            folder_after: None,
             toasts: toast::Toasts::default(),
             expansions: HashMap::new(),
             wrap_cache: None,
@@ -892,6 +900,7 @@ impl Viewer {
         self.loading = true;
         self.follow_file = None;
         self.advance_to = None;
+        self.folder_after = None;
         self.snapshot = None;
         // Another revision of the same project stays on screen until the new
         // comparison is there, instead of flashing an empty window.
@@ -917,6 +926,8 @@ impl Viewer {
         self.tree = Tree::default();
         self.staged_tree = Tree::default();
         self.selected = None;
+        self.folder = None;
+        self.folder_after = None;
         self.cache.clear();
         self.requested.clear();
         self.scroll_offsets.clear();
@@ -1049,6 +1060,8 @@ impl Viewer {
     /// Select a file for the user. While something is being staged this also
     /// calls off the move to the next file that would follow.
     fn user_select(&mut self, index: usize) {
+        self.folder = None;
+        self.folder_after = None;
         if self.selected != Some(index) {
             self.selected = Some(index);
             if self.staging_pending {
@@ -1222,6 +1235,7 @@ impl Viewer {
         self.follow_file = None;
         self.next_refresh = Instant::now() + REFRESH_INTERVAL;
         let advance_to = self.advance_to.take();
+        let folder_after = self.folder_after.take();
         // The user moved on while this was read: take the new file list, but
         // stay on their file.
         let moved_to = Some(self.selected_key()).filter(|key| *key != selected);
@@ -1236,6 +1250,9 @@ impl Viewer {
             }
         };
         self.refresh_error = None;
+        if let Some(folder) = folder_after {
+            self.folder = folder;
+        }
         if let Some(history) = result.history {
             match history {
                 Ok(history) => {
@@ -1436,6 +1453,7 @@ impl Viewer {
                         }
                         Err(error) => {
                             self.advance_to = None;
+                            self.folder_after = None;
                             self.staging_error = Some(error);
                         }
                     }
