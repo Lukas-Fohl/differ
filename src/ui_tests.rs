@@ -135,7 +135,6 @@ fn scene(files: Vec<git::ChangedFile>, selected: Option<usize>) -> Scene {
     viewer.events = events;
     viewer.loading = false;
     viewer.settings.theme = settings::Theme::Dark;
-    viewer.settings.look = settings::Look::Plain;
     viewer.history = Some(history());
     let c = Arc::new(Comparison {
         repo: REPO.into(),
@@ -180,12 +179,6 @@ fn working_tree() -> Scene {
         changed("old/removed.txt", "D", false, 0, 14),
     ];
     scene(files, Some(2))
-}
-
-/// The same scene in the garden look.
-fn garden(mut scene: Scene) -> Scene {
-    scene.viewer.settings.look = settings::Look::Garden;
-    scene
 }
 
 fn harness(scene: Scene, (width, height): (f32, f32)) -> Harness<'static, Scene> {
@@ -235,6 +228,8 @@ fn sidebar_fits(harness: &Harness<'_, Scene>, label: &str) {
     let widgets: Vec<_> = panel_widgets(ctx)
         .into_iter()
         .filter(|widget| sidebar.contains(widget.interact_rect.center()))
+        // What the sidebar lies on is centred there, too, if it is wide.
+        .filter(|widget| widget.rect == sidebar || !widget.rect.contains_rect(sidebar))
         .collect();
     // Sections, folders and files of `working_tree`, plus the header.
     assert!(
@@ -580,14 +575,16 @@ fn key(harness: &mut Harness<'_, Scene>, key: egui::Key, text: Option<&str>) {
 #[test]
 fn a_hovered_change_block_can_be_staged() {
     let mut harness = harness(working_tree(), SIZES[0]);
-    assert!(harness.query_by_label("Stage hunk").is_none());
+    // The toolbar always has one.
+    assert_eq!(harness.query_all_by_label("Stage hunk").count(), 1);
     let line = harness
         .get_all_by_label_contains("Keep the selection")
         .next();
     let line = line.expect("a changed line").rect().center();
     harness.event(egui::Event::PointerMoved(line));
     harness.run_steps(2);
-    let stage = harness.get_by_label("Stage hunk").rect().center();
+    let stage = harness.get_all_by_label("Stage hunk").last();
+    let stage = stage.unwrap().rect().center();
     // Only the buttons are aimed at, wherever they overlap a neighbour row.
     click(&mut harness, stage, 1);
     let staged = harness
@@ -596,6 +593,29 @@ fn a_hovered_change_block_can_be_staged() {
         .try_iter()
         .any(|request| matches!(request, Request::StageHunk(..)));
     assert!(staged);
+}
+
+/// The toolbar acts on the selected file and the change the cursor is on.
+#[test]
+fn toolbar_buttons_move_and_stage() {
+    let mut h = harness(working_tree(), (1280.0, 800.0));
+    h.get_by_label("↓ Next").click();
+    h.run_steps(2);
+    let first = cursor_line(&h);
+    h.get_by_label("↓ Next").click();
+    h.run_steps(2);
+    assert!(cursor_line(&h) > first);
+    assert_eq!(staging(&h), 0);
+    h.get_all_by_label("Stage hunk").next().unwrap().click();
+    h.run_steps(2);
+    let mut requests = h.state().requests.try_iter();
+    assert!(requests.any(|request| matches!(request, Request::StageHunk(..))));
+    drop(requests);
+    let mut h = harness(working_tree(), (1280.0, 800.0));
+    h.get_by_label("Stage file").click();
+    h.run_steps(2);
+    assert_eq!(staging(&h), 1);
+    assert!(h.query_by_label("Staging…").is_some());
 }
 
 #[test]
@@ -697,17 +717,17 @@ fn ctrl_w_switches_panes_and_swallows_every_other_key() {
     let mut h = harness(working_tree(), SIZES[0]);
     assert_eq!(pane(&h), Pane::Files);
     for (keys, expected) in [
-        ("^wl", Pane::Diff),
-        ("^wh", Pane::Files),
+        ("^wh", Pane::Diff),
+        ("^wl", Pane::Files),
         // Ctrl may stay held.
-        ("^w^l", Pane::Diff),
-        ("^w^h", Pane::Files),
+        ("^w^h", Pane::Diff),
+        ("^w^l", Pane::Files),
         ("^w^w", Pane::Diff),
         ("^ww", Pane::Files),
         ("^wp", Pane::Diff),
-        ("^w<ArrowLeft>", Pane::Files),
+        ("^w<ArrowRight>", Pane::Files),
         // Nothing beyond either side.
-        ("^wh", Pane::Files),
+        ("^wl", Pane::Files),
     ] {
         type_keys(&mut h, keys);
         assert_eq!(pane(&h), expected, "{keys}");
@@ -918,7 +938,7 @@ fn enter_stages_in_the_file_list_only() {
     let mut h = harness(working_tree(), SIZES[0]);
     type_keys(&mut h, "l<Enter>");
     assert_eq!(staging(&h), 0, "in the diff it unfolds");
-    type_keys(&mut h, "^wh<Enter>");
+    type_keys(&mut h, "^wl<Enter>");
     assert_eq!(staging(&h), 1);
     // The Enter that leaves the filter does not stage.
     let mut h = harness(working_tree(), SIZES[0]);
@@ -1059,7 +1079,7 @@ fn a_selection_ends_and_never_stages() {
     type_keys(&mut h, "<Escape>");
     assert!(h.state().viewer.visual.is_none());
     // So do the file list, another file and the mouse.
-    type_keys(&mut h, "v^wh");
+    type_keys(&mut h, "v^wl");
     assert!(h.state().viewer.visual.is_none());
     type_keys(&mut h, "V");
     let line = h.get_all_by_label_contains("Keep the selection").next();
@@ -1663,7 +1683,7 @@ fn clicking_a_pane_focuses_it() {
     // Scrolling with the wheel takes the cursor along.
     let mut h = harness(working_tree(), (941.0, 500.0));
     type_keys(&mut h, "lgg");
-    h.event(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
+    h.event(egui::Event::PointerMoved(egui::pos2(300.0, 400.0)));
     for _ in 0..20 {
         h.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
@@ -1689,34 +1709,6 @@ fn the_shortcut_list_fits_and_blocks_other_keys() {
         type_keys(&mut h, "<Escape>");
         h.run_steps(2);
         assert!(h.query_by_label("Keyboard shortcuts").is_none());
-    }
-}
-
-/// Clicking a plant opens its file, and staging is what makes it bloom.
-#[test]
-fn garden_plants_open_their_files() {
-    let mut harness = harness(garden(working_tree()), (1280.0, 800.0));
-    assert_eq!(harness.state().viewer.selected, Some(2));
-    let first = harness.state().viewer.sidebar_order()[0];
-    harness.get_by_label("docs/guide.md").click();
-    harness.run_steps(3);
-    assert_eq!(harness.state().viewer.selected, Some(first));
-}
-
-/// The garden and its toolbar fit every window, with any number of files.
-#[test]
-fn garden_stays_inside_the_window() {
-    for size in SIZES.into_iter().chain([(420.0, 360.0), (3000.0, 1200.0)]) {
-        for count in [0, 1, 7, 300] {
-            let files = (0..count)
-                .map(|n| changed(&format!("src/{n}.rs"), "M", n % 3 == 0, n, n))
-                .collect();
-            let harness = harness(garden(scene(files, (count > 0).then_some(0))), size);
-            for widget in panel_widgets(&harness.ctx) {
-                let right = widget.interact_rect.right();
-                assert!(right <= size.0 + EPS, "{size:?}, {count} files: {right}");
-            }
-        }
     }
 }
 
@@ -1768,34 +1760,6 @@ fn snapshots() {
         ),
         ("working_tree_light_1900x1100", light, SIZES[1]),
     ];
-    let garden_by_day = || {
-        let mut scene = garden(working_tree());
-        scene.viewer.settings.full = true;
-        scene.viewer.settings.theme = settings::Theme::Light;
-        scene
-    };
-    let many = || {
-        let files = (0..40).map(|n| {
-            let path = format!("src/part_{}/file_{n}.rs", n / 9);
-            changed(&path, "M", n < 6, n * n, n)
-        });
-        garden(scene(files.collect(), Some(12)))
-    };
-    let gardens: [Shot; 5] = [
-        ("garden_day_1280x800", garden_by_day, (1280.0, 800.0)),
-        (
-            "garden_night_1280x800",
-            || garden(working_tree()),
-            (1280.0, 800.0),
-        ),
-        ("garden_many_1280x800", many, (1280.0, 800.0)),
-        ("garden_narrow_700x700", || garden(working_tree()), SIZES[2]),
-        (
-            "garden_no_changes_1280x800",
-            || garden(scene(Vec::new(), None)),
-            (1280.0, 800.0),
-        ),
-    ];
     // One harness at a time; report every mismatch together at the end.
     let mut results = egui_kittest::SnapshotResults::new();
     for (name, light, keys) in [
@@ -1813,7 +1777,7 @@ fn snapshots() {
         harness.snapshot(name);
         results.extend_harness(&mut harness);
     }
-    for (name, make, size) in scenes.into_iter().chain(gardens) {
+    for (name, make, size) in scenes {
         let mut harness = harness(make(), size);
         harness.snapshot(name);
         results.extend_harness(&mut harness);

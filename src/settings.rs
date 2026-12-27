@@ -45,41 +45,11 @@ impl Theme {
     }
 }
 
-/// The style of the whole interface.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Look {
-    /// Every changed file is a plant that blooms once it is staged.
-    #[default]
-    Garden,
-    /// Neutral greys and nothing else.
-    Plain,
-}
-
-impl Look {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Garden => "garden",
-            Self::Plain => "plain",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "garden" => Some(Self::Garden),
-            "plain" => Some(Self::Plain),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub split: bool,
     pub full: bool,
     pub theme: Theme,
-    pub look: Look,
-    /// Keep the garden low, to show more code.
-    pub low_garden: bool,
     pub code_zoom: f32,
     pub sidebar_width: f32,
     pub ignore_whitespace: bool,
@@ -97,10 +67,8 @@ impl Default for Settings {
             split: false,
             full: false,
             theme: Theme::System,
-            look: Look::default(),
-            low_garden: false,
             code_zoom: 1.0,
-            sidebar_width: 272.0,
+            sidebar_width: 340.0,
             ignore_whitespace: false,
             wrap: false,
             last_repo: None,
@@ -168,8 +136,6 @@ impl Settings {
                         explicit_theme = true;
                     }
                 }
-                "look" => settings.look = Look::parse(value).unwrap_or(settings.look),
-                "low_garden" => settings.low_garden = value.parse().unwrap_or(settings.low_garden),
                 "zoom" => settings.code_zoom = bounded(value, settings.code_zoom, 0.5, 2.0),
                 "flat_list" => settings.flat_list = value.parse().unwrap_or(settings.flat_list),
                 "sidebar_width" => {
@@ -214,13 +180,11 @@ impl Settings {
         let result = (|| {
             write!(
                 output,
-                "differ-settings-v1\nsplit={}\nfull={}\ntheme={}\nlight={}\nlook={}\nlow_garden={}\nzoom={}\nsidebar_width={}\nflat_list={}\nignore_whitespace={}\nwrap={}\n\n",
+                "differ-settings-v1\nsplit={}\nfull={}\ntheme={}\nlight={}\nzoom={}\nsidebar_width={}\nflat_list={}\nignore_whitespace={}\nwrap={}\n\n",
                 self.split,
                 self.full,
                 self.theme.name(),
                 self.theme == Theme::Light,
-                self.look.name(),
-                self.low_garden,
                 self.code_zoom,
                 self.sidebar_width,
                 self.flat_list,
@@ -290,8 +254,6 @@ mod tests {
             split: true,
             full: true,
             theme: Theme::Light,
-            look: Look::Plain,
-            low_garden: true,
             code_zoom: 1.3,
             sidebar_width: 300.0,
             ignore_whitespace: true,

@@ -1,10 +1,10 @@
 mod cursor;
-mod garden;
 mod highlight;
 mod keys;
 mod loader;
 mod settings;
 mod sidebar;
+mod studio;
 mod theme;
 mod toast;
 #[cfg(test)]
@@ -1513,7 +1513,7 @@ const MAX_CACHED_FILES: usize = 32;
 const LONG_LINE_CHARS: usize = 4000;
 const CODE_ROW_HEIGHT: f32 = 16.0;
 const SPLIT_COLUMN_GAP: f32 = 12.0;
-const SIDEBAR_DIVIDER_WIDTH: f32 = 10.0;
+const SIDEBAR_DIVIDER_WIDTH: f32 = studio::GAP;
 
 fn scrollbar_style(reserved: bool) -> egui::style::ScrollStyle {
     egui::style::ScrollStyle {
@@ -1543,39 +1543,6 @@ fn style_reserved_scrollbar(ui: &mut egui::Ui) {
     visuals.widgets.inactive.bg_fill = thumb.gamma_multiply(0.55);
     visuals.widgets.hovered.bg_fill = thumb.gamma_multiply(0.8);
     visuals.widgets.active.bg_fill = accent;
-}
-
-/// The raised sheet the diff is shown on.
-/// `focused` marks it as the pane the keyboard acts on.
-fn sheet_frame(ctx: &egui::Context, focused: bool, outer_margin: egui::Margin) -> egui::Frame {
-    let style = ctx.style();
-    let stroke = if focused {
-        let accent = theme::palette(style.visuals.dark_mode).accent;
-        egui::Stroke::new(
-            style.visuals.window_stroke.width,
-            accent.gamma_multiply(0.75),
-        )
-    } else {
-        style.visuals.window_stroke
-    };
-    let frame = egui::Frame::new()
-        .fill(style.visuals.extreme_bg_color)
-        .stroke(stroke)
-        .inner_margin(egui::Margin::symmetric(14, 10))
-        .outer_margin(outer_margin);
-    if theme::garden() {
-        let mut margin = egui::Margin::symmetric(14, 10);
-        margin.top += garden::OVERHANG as i8;
-        frame
-            .corner_radius(egui::CornerRadius {
-                sw: 14,
-                se: 14,
-                ..Default::default()
-            })
-            .inner_margin(margin)
-    } else {
-        frame
-    }
 }
 
 fn startup_repo(
@@ -1643,10 +1610,6 @@ fn main() {
     let viewer = Viewer::start(options, store.last_attempted.clone());
     // Load the syntax definitions while the window opens.
     thread::spawn(highlight::warm_up);
-    if garden::chosen(&viewer) {
-        let light = viewer.settings.theme.is_light(None);
-        thread::spawn(move || garden::warm_up(light));
-    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("differ")
@@ -1778,11 +1741,15 @@ fn project_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
         .file_name()
         .unwrap_or(repo.as_os_str())
         .to_string_lossy();
-    let title = egui::RichText::new(name.as_ref())
-        .font(theme::display(ui.ctx(), 15.0))
-        .strong();
+    let p = theme::palette(ui.visuals().dark_mode);
+    let title = egui::RichText::new(format!("{name}  ⏷")).font(theme::display(ui.ctx(), 12.5));
     let button = ui
-        .add(egui::Button::new(title).truncate())
+        .add(
+            egui::Button::new(title)
+                .fill(p.raised)
+                .stroke(egui::Stroke::new(1.0, p.edge()))
+                .truncate(),
+        )
         .on_hover_text(format!("Project: {}", repo.display()));
     let just_opened = button.clicked();
     egui::Popup::menu(&button)
@@ -2095,219 +2062,6 @@ fn handle_dropped_folder(ctx: &egui::Context, viewer: &mut Viewer) {
 }
 
 /// The diff view toggles, laid out inside a wrapping row.
-fn view_toggles(ui: &mut egui::Ui, viewer: &mut Viewer) {
-    let settings = &mut viewer.settings;
-    theme::segmented(
-        ui,
-        "split",
-        &mut settings.split,
-        &[(false, "Inline"), (true, "Side by side")],
-    );
-    theme::segmented(
-        ui,
-        "full",
-        &mut settings.full,
-        &[(false, "Changes"), (true, "Full file")],
-    );
-}
-
-fn header_chip(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
-    egui::Frame::new()
-        .fill(ui.visuals().widgets.hovered.bg_fill)
-        .corner_radius(theme::radius())
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).small().color(color))
-        })
-        .inner
-}
-
-/// One wrapping row: path, status, change counts, then the view toggles,
-/// actions and staging button pushed to the right edge.
-fn diff_header(
-    ui: &mut egui::Ui,
-    viewer: &mut Viewer,
-    c: &Comparison,
-    index: usize,
-    result: Option<&Result<Arc<Prepared>, String>>,
-) {
-    let file = &c.files[index];
-    let full_path = file.path.to_string_lossy();
-    let name = file
-        .path
-        .file_name()
-        .unwrap_or(file.path.as_os_str())
-        .to_string_lossy();
-    let prepared = result.and_then(|result| result.as_ref().ok());
-    let dark = ui.visuals().dark_mode;
-    let weak = ui.visuals().weak_text_color();
-    // Row 1: file identity on the left (path truncates first), file actions
-    // pinned right. Row 2: view toggles, wrapping group by group.
-    let row = egui::vec2(ui.available_width(), 32.0);
-    // A narrow pane keeps only the staging button beside the name.
-    let roomy = row.x >= 360.0;
-    ui.allocate_ui_with_layout(
-        row,
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            if c.working_tree {
-                let unavailable = if file.status == "U" {
-                    Some("Resolve merge conflicts first")
-                } else if viewer.staging_in_progress() {
-                    Some("Updating staging area…")
-                } else if viewer.refresh_error.is_some() {
-                    Some("Reload the repository before staging")
-                } else {
-                    None
-                };
-                let label = if file.staged {
-                    "Unstage file"
-                } else {
-                    "Stage file"
-                };
-                let button =
-                    ui.add_enabled(unavailable.is_none(), theme::primary_button(ui, label));
-                if button
-                    .on_hover_text("Space")
-                    .on_disabled_hover_text(unavailable.unwrap_or_default())
-                    .clicked()
-                {
-                    viewer.toggle_staging(&[index]);
-                }
-            }
-            if roomy {
-                file_buttons(ui, viewer, c, index, prepared);
-            }
-            ui.add_space(6.0);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                // File name first, folder after it, so narrow panes truncate
-                // the folder rather than the name.
-                let mut job = egui::text::LayoutJob::default();
-                let style = ui.style();
-                egui::RichText::new(name.as_ref())
-                    .font(theme::display(ui.ctx(), 15.0))
-                    .strong()
-                    .append_to(
-                        &mut job,
-                        style,
-                        egui::FontSelection::Default,
-                        egui::Align::Center,
-                    );
-                if let Some(parent) = file.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    egui::RichText::new(format!("  {}/", parent.to_string_lossy()))
-                        .color(weak)
-                        .append_to(
-                            &mut job,
-                            style,
-                            egui::FontSelection::Default,
-                            egui::Align::Center,
-                        );
-                }
-                // The sidebar section shows which side this is; spell it
-                // out on hover instead of in a chip.
-                let hover = if !c.working_tree {
-                    full_path.to_string()
-                } else if file.staged {
-                    format!("{full_path}\nStaged: HEAD → index")
-                } else {
-                    format!("{full_path}\nUnstaged: index → working tree")
-                };
-                ui.add(egui::Label::new(job).truncate())
-                    .on_hover_text(hover);
-            });
-        },
-    );
-    ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        if let Some(text) = labels::status_chip(file) {
-            let status = if file.untracked {
-                'A'
-            } else {
-                file.status.chars().next().unwrap_or('M')
-            };
-            header_chip(ui, &text, status_color(status, dark));
-        }
-        if let Some(prepared) = prepared {
-            let (added, removed) = patch::change_counts(&prepared.diff.rows);
-            if added + removed > 0 {
-                ui.label(egui::RichText::new(format!("+{added}")).color(status_color('A', dark)));
-                ui.label(egui::RichText::new(format!("−{removed}")).color(status_color('D', dark)))
-                    .on_hover_text(format!("{added} added, {removed} removed lines"));
-            }
-        }
-        ui.add_space(8.0);
-        view_toggles(ui, viewer);
-        if !roomy {
-            file_buttons(ui, viewer, c, index, prepared);
-        }
-    });
-}
-
-/// Open and copy the selected file.
-fn file_buttons(
-    ui: &mut egui::Ui,
-    viewer: &mut Viewer,
-    c: &Comparison,
-    index: usize,
-    prepared: Option<&Arc<Prepared>>,
-) {
-    let file = &c.files[index];
-    let prepared = prepared.filter(|prepared| !prepared.diff.rows.is_empty());
-    ui.scope(|ui| {
-        theme::pill_buttons(ui);
-        let exists = std::fs::symlink_metadata(c.repo.join(&file.path)).is_ok();
-        let open = ui
-            .add_enabled(exists, egui::Button::new("Open"))
-            .on_hover_text(format!(
-                "Open at the first change with ${} or the default app",
-                actions::EDITOR_VARIABLE
-            ))
-            .on_disabled_hover_text("This file does not exist in the working tree");
-        if open.clicked() {
-            let line = prepared
-                .and_then(|prepared| patch::first_changed_line(&prepared.diff.rows))
-                .unwrap_or(1);
-            viewer.open_file(c, index, line);
-        }
-        ui.menu_button("Copy", |ui| {
-            if ui
-                .add(egui::Button::new("Path").shortcut_text("Ctrl+Shift+C"))
-                .clicked()
-            {
-                ui.ctx().copy_text(file.path.to_string_lossy().into_owned());
-                viewer.toasts.info("Copied path");
-                ui.close();
-            }
-            if ui
-                .button("Changes as patch")
-                .on_hover_text("This file's unified diff, for git apply")
-                .clicked()
-            {
-                viewer.copy_patch(ui.ctx(), c, index);
-                ui.close();
-            }
-            ui.separator();
-            for (label, right, done) in [
-                ("Old version", false, "Copied old version"),
-                ("New version", true, "Copied new version"),
-            ] {
-                let button = ui
-                    .add_enabled(prepared.is_some(), egui::Button::new(label))
-                    .on_hover_text("The whole file's text");
-                if let Some(prepared) = prepared.filter(|_| button.clicked()) {
-                    ui.ctx()
-                        .copy_text(view::file_text(&prepared.diff.rows, right));
-                    viewer.toasts.info(done);
-                    ui.close();
-                }
-            }
-        });
-    });
-}
-
 fn current_scroll_key(viewer: &Viewer) -> Option<(egui::Id, bool, bool)> {
     viewer.selected.and_then(|index| {
         viewer.comparison.as_ref().map(|c| {
@@ -2363,18 +2117,6 @@ fn view_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
         ui.checkbox(&mut viewer.settings.wrap, "Wrap lines")
             .on_hover_text("Soft-wrap long lines instead of scrolling horizontally");
         ui.separator();
-        ui.label("Look");
-        ui.radio_value(&mut viewer.settings.look, settings::Look::Garden, "Garden")
-            .on_hover_text("Every changed file is a plant that blooms once it is staged");
-        if viewer.settings.look == settings::Look::Garden {
-            ui.indent("garden", |ui| {
-                ui.checkbox(&mut viewer.settings.low_garden, "Keep it low")
-                    .on_hover_text("Leave more room for the code");
-            });
-        }
-        ui.radio_value(&mut viewer.settings.look, settings::Look::Plain, "Plain")
-            .on_hover_text("Neutral greys and nothing else");
-        ui.separator();
         ui.label("Theme");
         let before = viewer.settings.theme;
         for (theme, label, hint) in [
@@ -2386,7 +2128,7 @@ fn view_menu(ui: &mut egui::Ui, viewer: &mut Viewer) {
             (
                 settings::Theme::Light,
                 "Light",
-                "Always use the light theme",
+                "Always use the light theme, Visual Studio's Blue",
             ),
             (settings::Theme::Dark, "Dark", "Always use the dark theme"),
         ] {
@@ -2439,6 +2181,7 @@ fn toolbar_picker(
         egui::vec2(width, ui.spacing().interact_size.y),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
+            theme::field_buttons(ui);
             let was_open = egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(id));
             // No minimum width: the button hugs the (possibly elided) label,
             // so the arrow always sits right after it.
@@ -2504,8 +2247,8 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
     let mut branch_filter = std::mem::take(&mut viewer.branch_filter);
     let mut commit_filter = std::mem::take(&mut viewer.commit_filter);
     // Lay out the View menu first, pinned right, so the pickers and the
-    // comparison line wrap in the space that remains instead of squeezing it.
-    theme::pill_buttons(ui);
+    // commands wrap in the space that remains instead of squeezing it.
+    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         ui.scope(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -2516,10 +2259,7 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
         ui.with_layout(
             egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
             |ui| {
-                // The sidebar shows it once a comparison is loaded.
-                if viewer.comparison.is_none() {
-                    project_menu(ui, viewer);
-                }
+                project_menu(ui, viewer);
                 if let Some(history) = &viewer.history {
                     let branch_label = if history.source == "HEAD" {
                         history
@@ -2672,61 +2412,7 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
             });
                     viewer.revision_picker = Some(revision_picker.id);
                 }
-                if let Some(line) = viewer.comparison_line() {
-                    // The pickers already name the branch: when the full line
-                    // does not fit, prefer `HEAD → Working tree` over eliding,
-                    // and move to a row of its own before eliding much.
-                    let text_width = |text: &str| {
-                        ui.painter()
-                            .layout_no_wrap(
-                                text.to_owned(),
-                                egui::TextStyle::Body.resolve(ui.style()),
-                                egui::Color32::PLACEHOLDER,
-                            )
-                            .size()
-                            .x
-                    };
-                    let short = viewer
-                        .comparison_line_short()
-                        .unwrap_or_else(|| line.clone());
-                    let remaining = ui.available_size_before_wrap().x;
-                    let width = if text_width(&short).min(120.0) <= remaining {
-                        remaining
-                    } else {
-                        // Wider than what is left, so egui starts a new row.
-                        ui.max_rect().width()
-                    };
-                    let shown = if text_width(&line) <= width {
-                        &line
-                    } else {
-                        &short
-                    };
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, ui.spacing().interact_size.y),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            let backing = ui.painter().add(egui::Shape::Noop);
-                            let garden = theme::garden();
-                            if garden {
-                                ui.add_space(15.0);
-                            }
-                            let label = ui
-                                .add(egui::Label::new(egui::RichText::new(shown).weak()).truncate())
-                                .on_hover_text(&line);
-                            if garden {
-                                // Something to read it on in front of the sky.
-                                ui.painter().set(
-                                    backing,
-                                    egui::Shape::rect_filled(
-                                        label.rect.expand2(egui::vec2(11.0, 3.0)),
-                                        theme::radius(),
-                                        ui.visuals().widgets.inactive.bg_fill.gamma_multiply(0.85),
-                                    ),
-                                );
-                            }
-                        },
-                    );
-                }
+                studio::commands(ui, viewer);
             },
         );
     });
@@ -2751,7 +2437,7 @@ fn toolbar(ui: &mut egui::Ui, viewer: &mut Viewer) {
 }
 
 fn sidebar_divider(ctx: &egui::Context) -> egui::Response {
-    egui::SidePanel::left("sidebar_divider")
+    egui::SidePanel::right("sidebar_divider")
         .exact_width(SIDEBAR_DIVIDER_WIDTH)
         .resizable(false)
         .show_separator_line(false)
@@ -2759,13 +2445,11 @@ fn sidebar_divider(ctx: &egui::Context) -> egui::Response {
         .show(ctx, |ui| {
             let rect = ui.max_rect().shrink2(egui::vec2(0.0, 4.0));
             let response = ui.interact(rect, ui.id().with("resize"), egui::Sense::drag());
-            let color = if response.hovered() || response.dragged() {
-                ui.visuals().selection.stroke.color
-            } else {
-                ui.visuals().window_stroke.color.gamma_multiply(0.6)
-            };
-            let grip = egui::Rect::from_center_size(rect.center(), egui::vec2(3.0, 32.0));
-            ui.painter().rect_filled(grip, 2.0, color);
+            if response.hovered() || response.dragged() {
+                let color = theme::palette(ui.visuals().dark_mode).title;
+                ui.painter()
+                    .rect_filled(rect.shrink2(egui::vec2(1.5, 0.0)), 0.0, color);
+            }
             response.on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal)
         })
         .inner
@@ -2807,46 +2491,65 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
     }
     vim::handle_shortcuts(ctx, viewer);
     let light = viewer.is_light(ctx);
-    theme::apply(ctx, light, viewer.settings.look);
-    let garden = theme::garden();
+    theme::apply(ctx, light);
     ctx.style_mut(|style| style.spacing.scroll = scrollbar_style(false));
-    if garden {
-        garden::soil(ctx, light);
-    } else {
-        theme::paint_backdrop(ctx, light);
-    }
+    theme::paint_backdrop(ctx, light);
+    let palette = theme::palette(!light);
     let error_color = status_color('D', !light);
     handle_dropped_folder(ctx, viewer);
-    let planted = garden.then(|| garden::show(ctx, viewer, light));
+    egui::TopBottomPanel::top("toolbar")
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(palette.toolbar)
+                .inner_margin(egui::Margin::symmetric(8, 5)),
+        )
+        .show(ctx, |ui| toolbar(ui, viewer));
+    egui::TopBottomPanel::bottom("status")
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(palette.bar)
+                .inner_margin(egui::Margin::symmetric(10, 2)),
+        )
+        .show(ctx, |ui| studio::status_bar(ui, viewer));
+    for (id, side) in [
+        ("gap_top", egui::panel::TopBottomSide::Top),
+        ("gap_bottom", egui::panel::TopBottomSide::Bottom),
+    ] {
+        egui::TopBottomPanel::new(side, id)
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_height(studio::GAP)
+            .frame(egui::Frame::NONE)
+            .show(ctx, |_| {});
+    }
+    for (id, side) in [
+        ("gap_left", egui::panel::Side::Left),
+        ("gap_right", egui::panel::Side::Right),
+    ] {
+        egui::SidePanel::new(side, id)
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_width(studio::GAP)
+            .frame(egui::Frame::NONE)
+            .show(ctx, |_| {});
+    }
     if let Some(c) = viewer.comparison.clone() {
-        let max_sidebar_width = (ctx.content_rect().width() - 220.0 - SIDEBAR_DIVIDER_WIDTH)
+        let max_sidebar_width = (ctx.content_rect().width() - 220.0 - 3.0 * studio::GAP)
             .clamp(settings::SIDEBAR_MIN, settings::SIDEBAR_MAX);
         let sidebar_width = viewer
             .sidebar_resize
             .unwrap_or(viewer.settings.sidebar_width)
             .clamp(settings::SIDEBAR_MIN, max_sidebar_width);
-        let frame = egui::Frame::new().inner_margin(egui::Margin {
-            // Room for the root, and for the turf that hangs into the panel.
-            left: if garden { garden::ROOT_SPACE as i8 } else { 14 },
-            right: 2,
-            top: if garden { 18 } else { 10 },
-            bottom: if garden { 0 } else { 8 },
-        });
-        egui::SidePanel::left("files")
+        egui::SidePanel::right("files")
             .show_separator_line(false)
-            .frame(egui::Frame::NONE)
+            .frame(egui::Frame::new().fill(palette.panel))
             .exact_width(sidebar_width)
             .resizable(false)
             .show(ctx, |ui| {
-                theme::in_soil(ui, |ui| {
-                    if garden {
-                        garden::main_root(ui, ui.max_rect());
-                    }
-                    frame.show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        sidebar::panel(ui, viewer, &c, light);
-                    });
-                });
+                ui.set_min_size(ui.available_size());
+                sidebar::panel(ui, viewer, &c);
                 if ui.input(|i| i.pointer.any_pressed()) && ui.ui_contains_pointer() {
                     viewer.vim.pane = Pane::Files;
                     ctx.request_repaint();
@@ -2855,7 +2558,7 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         let divider = sidebar_divider(ctx);
         if divider.dragged() {
             viewer.sidebar_resize = Some(
-                (sidebar_width + divider.drag_delta().x)
+                (sidebar_width - divider.drag_delta().x)
                     .clamp(settings::SIDEBAR_MIN, max_sidebar_width),
             );
             ctx.request_repaint();
@@ -2864,40 +2567,36 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             if let Some(width) = viewer.sidebar_resize.take() {
                 let final_delta = ctx.input(|input| input.pointer.delta().x);
                 viewer.settings.sidebar_width =
-                    (width + final_delta).clamp(settings::SIDEBAR_MIN, max_sidebar_width);
+                    (width - final_delta).clamp(settings::SIDEBAR_MIN, max_sidebar_width);
                 ctx.request_repaint();
             }
         }
     } else {
         viewer.sidebar_resize = None;
     }
-    let left = if viewer.comparison.is_some() { 0 } else { 12 };
-    if !garden {
-        egui::TopBottomPanel::top("toolbar")
-            .show_separator_line(false)
-            .frame(egui::Frame::new().inner_margin(egui::Margin {
-                left: left + 4,
-                right: 14,
-                top: 8,
-                bottom: 6,
-            }))
-            .show(ctx, |ui| toolbar(ui, viewer));
-    }
     if viewer.selected.is_none() {
         viewer.vim.pane = Pane::Files;
     }
     let diff_focused = viewer.vim.pane == Pane::Diff;
     viewer.check_visual();
-    let frame = sheet_frame(
-        ctx,
-        diff_focused,
-        egui::Margin {
-            left,
-            right: if garden { 14 } else { 0 },
-            top: 0,
-            bottom: if garden { 12 } else { 0 },
-        },
-    );
+    let shown = viewer.comparison.clone().zip(viewer.selected);
+    if let Some((c, index)) = shown.filter(|_| viewer.error.is_none()) {
+        egui::TopBottomPanel::top("document_tab")
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| studio::document_tab(ui, viewer, &c, index));
+        egui::TopBottomPanel::bottom("document_footer")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.panel)
+                    .inner_margin(egui::Margin::symmetric(4, 1)),
+            )
+            .show(ctx, |ui| studio::document_footer(ui, viewer, &c, index));
+    }
+    let frame = egui::Frame::new()
+        .fill(palette.sheet)
+        .inner_margin(egui::Margin::symmetric(4, 2));
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
         if let Some(error) = &viewer.error {
             ui.heading("Could not open comparison");
@@ -2919,8 +2618,6 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         };
         let file = &c.files[index];
         let result = viewer.cache.get(&index).cloned();
-        diff_header(ui, viewer, &c, index, result.as_ref());
-        ui.add_space(8.0);
         let Some(result) = result else {
             ui.spinner();
             ui.label("Loading diff…");
@@ -2959,7 +2656,7 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
         let row_height = CODE_ROW_HEIGHT * zoom;
         let full = viewer.settings.full;
         let show_change_marks = rows.len() as f32 * row_height > ui.available_height();
-        let marks_width = 5.0;
+        let marks_width = 11.0;
         let overview_scroll_style = scrollbar_style(true);
         let (scroll_width, viewport_width) = if show_change_marks {
             let scroll_width =
@@ -3491,11 +3188,6 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
                     ui.visuals().weak_text_color().gamma_multiply(0.18),
                 );
                 paint_change_overview(ui, marks_rect, rows, &prepared.diff);
-                if garden {
-                    let y = marks_rect.top() + bottom * marks_rect.height() - 26.0;
-                    let edge = egui::pos2(marks_rect.right(), y);
-                    garden::snail(ui, ui.painter(), edge);
-                }
                 let marks = marks
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Click or drag to jump to changes");
@@ -3630,9 +3322,6 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
             viewer.hunk_action(ui.ctx(), &c, index, &prepared, action, block);
         }
     });
-    if let Some(planted) = &planted {
-        garden::front(ctx, viewer, planted, light);
-    }
     let refresh_error = viewer
         .refresh_error
         .as_ref()
@@ -3666,10 +3355,8 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
     {
         viewer.open_file(&c, index, 1);
     }
-    let files = egui::containers::panel::PanelState::load(ctx, egui::Id::new("files"));
-    let left = files.map_or(0.0, |panel| panel.rect.right());
     viewer.vim.typing = vim::typing(ctx);
-    vim::pending_keys(ctx, viewer, left + SIDEBAR_DIVIDER_WIDTH + 14.0);
+    vim::pending_keys(ctx, viewer);
     let scroll = std::mem::take(&mut viewer.help_scroll);
     vim::shortcuts_window(ctx, &mut viewer.show_shortcuts, scroll);
 }
@@ -3779,7 +3466,6 @@ fn render_code_rows(
         let top_left = ui.cursor().min;
         let rect = egui::Rect::from_min_size(top_left, egui::vec2(row_width, row_height));
         drawn.push((row_index, rect));
-        cursor_row(ui, hunks, row_index, rect);
         reveal = render_code_row(
             ui,
             row_index,
@@ -3794,12 +3480,13 @@ fn render_code_rows(
             hunks.selection.as_ref(),
         )
         .or(reveal);
+        cursor_row(ui, hunks, row_index, rect);
     }
     hunk_buttons(ui, hunks, rows, &prepared.diff, &drawn, row_height, zoom);
     reveal
 }
 
-/// Highlight the row if the cursor is on it: strongly while the keyboard acts
+/// Highlight the row just drawn if the cursor is on it: strongly while the keyboard acts
 /// on the diff, faintly otherwise.
 fn cursor_row(ui: &egui::Ui, hunks: &HunkButtons, row: usize, rect: egui::Rect) {
     let Some((_, focused)) = hunks.cursor.filter(|(cursor, _)| *cursor == row) else {
@@ -3809,17 +3496,15 @@ fn cursor_row(ui: &egui::Ui, hunks: &HunkButtons, row: usize, rect: egui::Rect) 
     let rect = rect
         .expand2(egui::vec2(0.0, ui.spacing().item_spacing.y / 2.0))
         .intersect(ui.clip_rect().expand2(egui::vec2(0.0, rect.height())));
-    let strength = if focused { 0.16 } else { 0.06 };
-    ui.painter()
-        .rect_filled(rect, 0.0, accent.gamma_multiply(strength));
-    if focused {
-        ui.painter().rect_stroke(
-            rect,
-            0.0,
-            egui::Stroke::new(1.0, accent.gamma_multiply(0.45)),
-            egui::StrokeKind::Inside,
-        );
-    }
+    // Framed over the code, since changed lines have a solid background.
+    let (fill, edge) = if focused { (0.1, 0.9) } else { (0.0, 0.35) };
+    ui.painter().rect(
+        rect,
+        0.0,
+        accent.gamma_multiply(fill),
+        egui::Stroke::new(1.0, accent.gamma_multiply(edge)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// Render soft-wrapped rows whose heights follow `offsets` (see
@@ -3858,7 +3543,6 @@ fn render_wrapped_rows(
             egui::vec2(row_width, height),
         );
         drawn.push((row_index, rect));
-        cursor_row(ui, hunks, row_index, rect);
         reveal = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 render_code_row(
@@ -3877,6 +3561,7 @@ fn render_wrapped_rows(
             })
             .inner
             .or(reveal);
+        cursor_row(ui, hunks, row_index, rect);
         row_index += 1;
     }
     hunk_buttons(ui, hunks, rows, &prepared.diff, &drawn, line_height, zoom);
@@ -4003,7 +3688,7 @@ fn hunk_buttons(
         }
         ui.painter().rect(
             bar,
-            10.0,
+            theme::RADIUS,
             theme::palette(ui.visuals().dark_mode).raised,
             ui.visuals().widgets.noninteractive.bg_stroke,
             egui::StrokeKind::Outside,
@@ -4020,7 +3705,7 @@ fn hunk_buttons(
                         ui.spacing_mut().button_padding = egui::Vec2::ZERO;
                         ui.spacing_mut().interact_size.y = 0.0;
                         let text = egui::RichText::new(*label).font(font.clone());
-                        ui.put(rect, egui::Button::new(text).corner_radius(theme::radius()))
+                        ui.put(rect, egui::Button::new(text).corner_radius(theme::RADIUS))
                     })
                     .inner
                 })
@@ -4087,13 +3772,10 @@ fn gap_row(
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(format!("Click to show {count} hidden {noun}"));
-    // Not from the visuals: the scroll area recolours those for its scrollbar.
-    let raised = theme::palette(ui.visuals().dark_mode).raised;
-    let fill = raised.gamma_multiply(if response.hovered() { 1.0 } else { 0.45 });
-    ui.painter().rect_filled(rect, 0.0, fill);
-    let body = egui::TextStyle::Body.resolve(ui.style());
-    let font = egui::FontId::new(13.0 * zoom, body.family);
-    let mut text = format!("··· {count} unchanged {noun} ···");
+    let p = theme::palette(ui.visuals().dark_mode);
+    let frame = ui.painter().add(egui::Shape::Noop);
+    let font = egui::FontId::monospace(12.0 * zoom);
+    let mut text = format!("{count} unchanged {noun}");
     let context = (hidden.end < total)
         .then(|| view::function_context(&prepared.diff.rows, &prepared.functions, hidden.end))
         .flatten();
@@ -4103,11 +3785,30 @@ fn gap_row(
     }
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let text_rect = painter.text(
-        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::pos2(rect.left() + 40.0 * zoom, rect.center().y),
         egui::Align2::LEFT_CENTER,
         text,
         font.clone(),
         ui.visuals().weak_text_color(),
+    );
+    // Framed like a collapsed region.
+    let around = egui::Rect::from_x_y_ranges(
+        text_rect.left() - 5.0..=text_rect.right() + 5.0,
+        rect.y_range(),
+    );
+    painter.set(
+        frame,
+        egui::epaint::RectShape::new(
+            around,
+            0.0,
+            if response.hovered() {
+                p.raised
+            } else {
+                p.sheet
+            },
+            egui::Stroke::new(1.0, p.edge()),
+            egui::StrokeKind::Inside,
+        ),
     );
     let mut reveal = response.clicked().then(|| hidden.clone());
     if count > 2 * GAP_STEP {
@@ -4269,13 +3970,11 @@ fn paint_change_overview(
         let bottom = top + run.len();
         let y = rect.top() + top as f32..=rect.top() + bottom as f32;
         top = bottom;
-        let both = run[0] == REMOVED | ADDED;
         for (mark, status, x) in [
-            (REMOVED, 'D', rect.left()..=half),
-            (ADDED, 'A', half..=rect.right()),
+            (REMOVED, 'D', rect.left()..=half - 0.5),
+            (ADDED, 'A', half + 0.5..=rect.right()),
         ] {
             if run[0] & mark != 0 {
-                let x = if both { x } else { rect.left()..=rect.right() };
                 painter.rect_filled(
                     egui::Rect::from_x_y_ranges(x, y.clone()),
                     0.0,
@@ -4328,8 +4027,7 @@ struct Gutter {
 /// glyphs are `glyph` wide. Side-by-side gutters take at most 60% of a cell.
 fn gutter(cell_width: f32, inline: bool, glyph: f32, digits: usize) -> Gutter {
     let numbers = digits.max(1) as f32 * glyph;
-    // The garden has a vine or leaves before the numbers.
-    let pad = glyph * if theme::garden() { 3.4 } else { 1.0 };
+    let pad = glyph;
     if inline {
         let old_right = pad + numbers;
         let new_right = old_right + 1.5 * glyph + numbers;
@@ -4355,16 +4053,13 @@ fn gutter(cell_width: f32, inline: bool, glyph: f32, digits: usize) -> Gutter {
 
 /// Stronger background for the changed words of a paired line.
 fn emphasis_background(kind: LineKind, dark_mode: bool) -> egui::Color32 {
-    let strength = if dark_mode { 0.34 } else { 0.16 };
     match kind {
-        LineKind::Added => theme::row_tint(true, dark_mode).gamma_multiply(strength),
-        LineKind::Removed => theme::row_tint(false, dark_mode).gamma_multiply(strength),
+        LineKind::Added => theme::row_fills(true, dark_mode).1,
+        LineKind::Removed => theme::row_fills(false, dark_mode).1,
         _ => egui::Color32::TRANSPARENT,
     }
 }
 
-/// Lay out one code line with syntax colors and intra-line emphasis. Byte
-/// ranges refer to the original text; tabs display as four spaces.
 #[allow(clippy::too_many_arguments)]
 fn code_job(
     text: &str,
@@ -4470,49 +4165,31 @@ fn cell(
     let ink = ui.visuals().text_color();
     let weak = ui.visuals().weak_text_color();
     let (tint, foreground, prefix) = match row.kind {
-        LineKind::Added => (Some(theme::row_tint(true, dark_mode)), p.added, "+"),
-        LineKind::Removed => (Some(theme::row_tint(false, dark_mode)), p.removed, "−"),
+        LineKind::Added => (Some(theme::row_fills(true, dark_mode).0), p.added, "+"),
+        LineKind::Removed => (Some(theme::row_fills(false, dark_mode).0), p.removed, "−"),
         LineKind::Note => (None, weak, " "),
         LineKind::Context => (None, ink, " "),
     };
-    if let Some(tint) = tint {
-        // Cover the spacing between rows, so a block reads as one shape.
-        let block = rect.expand2(egui::vec2(0.0, ui.spacing().item_spacing.y / 2.0));
-        ui.painter().rect_filled(
-            block,
-            0.0,
-            tint.gamma_multiply(if dark_mode { 0.15 } else { 0.11 }),
-        );
-        if theme::garden() {
-            let glyph =
-                ui.fonts_mut(|fonts| fonts.glyph_width(&egui::FontId::monospace(13.0 * zoom), 'M'));
-            let rows = &prepared.diff.rows;
-            let same = |other: Option<&git::DiffLine>| other.is_some_and(|o| o.kind == row.kind);
-            garden::margin(
-                ui.painter(),
-                block,
-                block.left() + 1.6 * glyph,
-                zoom,
-                row.kind == LineKind::Added,
-                !same(index.checked_sub(1).and_then(|i| rows.get(i))),
-                !same(rows.get(index + 1)),
-                index,
-            );
-        } else {
-            ui.painter().rect_filled(
-                block.with_max_x(block.left() + 3.0),
-                0.0,
-                tint.gamma_multiply(0.9),
-            );
-        }
-    } else if row.kind == LineKind::Note {
-        ui.painter().rect_filled(rect, 0.0, p.raised);
-    }
     let font = egui::FontId::monospace(13.0 * zoom);
-    let color = weak.gamma_multiply(0.8);
+    let color = p.line_number;
     let glyph = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'M')).max(1.0);
     let gutter = gutter(rect.width(), inline, glyph, prepared.number_digits);
     let gutter_width = gutter.width;
+    if let Some(tint) = tint {
+        // Cover the spacing between rows, so a block reads as one shape. The
+        // numbers stay on the sheet, with a bar between them and the code.
+        let block = rect.expand2(egui::vec2(0.0, ui.spacing().item_spacing.y / 2.0));
+        let bar = rect.left() + gutter.new_right + 0.35 * glyph;
+        let code = bar + (0.4 * glyph).max(2.0);
+        ui.painter().rect_filled(block.with_min_x(code), 0.0, tint);
+        ui.painter().rect_filled(
+            egui::Rect::from_x_y_ranges(bar..=code, block.y_range()),
+            0.0,
+            foreground,
+        );
+    } else if row.kind == LineKind::Note {
+        ui.painter().rect_filled(rect, 0.0, p.panel);
+    }
     // Wrapped rows keep their line numbers beside the first visual line.
     let center = wrap.map_or(rect.center().y, |wrap| rect.top() + wrap.line_height / 2.0);
     if inline {
@@ -5605,8 +5282,9 @@ mod header_tests {
                 |ctx| {
                     egui::TopBottomPanel::top("toolbar").show(ctx, |ui| toolbar(ui, &mut viewer));
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let result = viewer.cache.get(&0).cloned();
-                        diff_header(ui, &mut viewer, &c, 0, result.as_ref());
+                        studio::document_tab(ui, &viewer, &c, 0);
+                        studio::document_footer(ui, &mut viewer, &c, 0);
+                        studio::status_bar(ui, &viewer);
                     });
                     let error = viewer.refresh_error.clone();
                     viewer.toasts.sync("refresh", error, None);

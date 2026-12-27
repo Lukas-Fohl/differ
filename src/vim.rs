@@ -81,7 +81,7 @@ impl Vim {
     /// What can follow the pending prefix.
     fn hint(&self) -> &'static str {
         match self.prefix {
-            Some(Prefix::Window) => "h files · l diff · w other",
+            Some(Prefix::Window) => "h diff · l files · w other",
             Some(Prefix::G) => "g first line or file",
             Some(Prefix::Z) => "z t b place · o unfold · R full file · M changes",
             Some(Prefix::Next) => "c next change",
@@ -444,10 +444,10 @@ fn after_prefix(
     let times = i64::from(count.unwrap_or(1));
     match (prefix, key) {
         (Prefix::Window, Key::H | Key::ArrowLeft | Key::T) if !press.shift => {
-            focus(ctx, viewer, Pane::Files)
+            focus(ctx, viewer, Pane::Diff)
         }
         (Prefix::Window, Key::L | Key::ArrowRight | Key::B) if !press.shift => {
-            focus(ctx, viewer, Pane::Diff)
+            focus(ctx, viewer, Pane::Files)
         }
         (Prefix::Window, Key::W | Key::P) => {
             let other = match viewer.vim.pane {
@@ -776,7 +776,7 @@ fn stage_file(ctx: &egui::Context, viewer: &mut Viewer) {
 
 /// Show the keys typed so far of an unfinished command, with what can follow,
 /// or that text is being selected.
-pub fn pending_keys(ctx: &egui::Context, viewer: &Viewer, left: f32) {
+pub fn pending_keys(ctx: &egui::Context, viewer: &Viewer) {
     let (typed, hint) = match &viewer.visual {
         _ if viewer.show_shortcuts => return,
         _ if viewer.vim.pending() => (viewer.vim.typed(), viewer.vim.hint()),
@@ -790,7 +790,7 @@ pub fn pending_keys(ctx: &egui::Context, viewer: &Viewer, left: f32) {
         None => return,
     };
     egui::Area::new(egui::Id::new("pending_keys"))
-        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(left, -24.0))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(20.0, -64.0))
         .order(egui::Order::Foreground)
         .interactable(false)
         .show(ctx, |ui| {
@@ -818,7 +818,7 @@ const SHORTCUTS: [&[Section]; 2] = [
         (
             "Panes",
             &[
-                ("Ctrl+W  h / l", "Focus the file list / the diff"),
+                ("Ctrl+W  h / l", "Focus the diff / the file list"),
                 ("Ctrl+W  w", "Focus the other one"),
                 ("Esc", "Cancel an unfinished command"),
             ],

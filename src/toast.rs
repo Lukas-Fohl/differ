@@ -171,8 +171,11 @@ impl Toasts {
             return events;
         }
         let mut dismissed = Vec::new();
+        // Over the code, clear of the file list and the status bar.
+        let files = egui::containers::panel::PanelState::load(ctx, egui::Id::new("files"));
+        let right = files.map_or(0.0, |panel| panel.rect.width());
         egui::Area::new(egui::Id::new("toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-right - 24.0, -64.0))
             .order(egui::Order::Foreground)
             .interactable(true)
             .show(ctx, |ui| {

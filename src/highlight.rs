@@ -4,7 +4,10 @@ use differ::git::{DiffLine, LineKind};
 use eframe::egui::Color32;
 use std::{ops::Range, path::Path, sync::OnceLock};
 use syntect::{
-    highlighting::{HighlightState, Highlighter, RangedHighlightIterator, Theme, ThemeSet},
+    highlighting::{
+        HighlightState, Highlighter, RangedHighlightIterator, StyleModifier, Theme, ThemeItem,
+        ThemeSettings,
+    },
     parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet},
 };
 
@@ -33,15 +36,70 @@ struct Assets {
     light: Theme,
 }
 
+/// The code colours of Visual Studio.
+fn visual_studio(dark: bool) -> Theme {
+    let rgb = |hex: u32| syntect::highlighting::Color {
+        r: (hex >> 16) as u8,
+        g: (hex >> 8) as u8,
+        b: hex as u8,
+        a: 255,
+    };
+    let item = |(scopes, on_dark, on_light): (&str, u32, u32)| ThemeItem {
+        scope: scopes.parse().expect("valid scope selectors"),
+        style: StyleModifier {
+            foreground: Some(rgb(if dark { on_dark } else { on_light })),
+            ..Default::default()
+        },
+    };
+    let scopes = [
+        (
+            "keyword, storage, constant.language, variable.language, entity.name.tag",
+            0x569CD6,
+            0x0000FF,
+        ),
+        ("keyword.operator, punctuation", 0xDCDCDC, 0x1E1E1E),
+        ("keyword.control", 0xD8A0DF, 0x8F08C4),
+        ("string", 0xD69D85, 0xA31515),
+        ("constant.numeric", 0xB5CEA8, 0x098658),
+        ("constant.character.escape", 0xFFD68F, 0xA0522D),
+        (
+            "comment, punctuation.definition.comment",
+            0x6FAE5A,
+            0x008000,
+        ),
+        (
+            "entity.name.function, support.function, variable.function, support.macro, entity.name.macro",
+            0xDCDCAA,
+            0x74531F,
+        ),
+        (
+            "entity.name.type, entity.name.struct, entity.name.enum, entity.name.class, entity.name.impl, entity.name.trait, support.type, support.class, storage.type.source",
+            0x4EC9B0,
+            0x217089,
+        ),
+        (
+            "variable.parameter, entity.other.attribute-name, support.type.property-name",
+            0x9CDCFE,
+            0x1F377F,
+        ),
+        ("markup.heading", 0x569CD6, 0x0000FF),
+    ];
+    Theme {
+        settings: ThemeSettings {
+            foreground: Some(rgb(if dark { 0xDCDCDC } else { 0x1E1E1E })),
+            ..Default::default()
+        },
+        scopes: scopes.into_iter().map(item).collect(),
+        ..Default::default()
+    }
+}
+
 fn assets() -> &'static Assets {
     static ASSETS: OnceLock<Assets> = OnceLock::new();
-    ASSETS.get_or_init(|| {
-        let mut themes = ThemeSet::load_defaults().themes;
-        Assets {
-            syntaxes: SyntaxSet::load_defaults_newlines(),
-            dark: themes.remove("base16-ocean.dark").unwrap_or_default(),
-            light: themes.remove("InspiredGitHub").unwrap_or_default(),
-        }
+    ASSETS.get_or_init(|| Assets {
+        syntaxes: SyntaxSet::load_defaults_newlines(),
+        dark: visual_studio(true),
+        light: visual_studio(false),
     })
 }
 
