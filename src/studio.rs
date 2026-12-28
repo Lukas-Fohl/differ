@@ -12,6 +12,9 @@ use std::sync::Arc;
 /// Space between the docked windows.
 pub const GAP: f32 = 6.0;
 
+/// Least width of the text in the document's tab.
+const TAB_WIDTH: f32 = 170.0;
+
 fn dark(ui: &egui::Ui) -> bool {
     ui.visuals().dark_mode
 }
@@ -26,6 +29,21 @@ fn staging_unavailable(viewer: &Viewer, status: &str) -> Option<&'static str> {
         Some("Reload the repository before staging")
     } else {
         None
+    }
+}
+
+/// Keep free what `label` is shorter than `other`, which takes its place at
+/// times, so that what comes after the button stays where it is.
+fn steady_space(ui: &mut egui::Ui, label: &str, other: &str) {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let width = |label: &str| {
+        let ink = Color32::PLACEHOLDER;
+        let text = ui.painter().layout_no_wrap(label.into(), font.clone(), ink);
+        text.size().x
+    };
+    let space = width(other) - width(label);
+    if space > 0.0 {
+        ui.add_space(space);
     }
 }
 
@@ -80,6 +98,7 @@ pub fn commands(ui: &mut egui::Ui, viewer: &mut Viewer) {
         {
             viewer.toggle_staging(&[index]);
         }
+        steady_space(ui, label, "Unstage file");
         let unavailable = viewer
             .hunk_unavailable(file)
             .or_else(|| prepared.is_none().then_some("No changed lines to stage"));
@@ -91,6 +110,7 @@ pub fn commands(ui: &mut egui::Ui, viewer: &mut Viewer) {
         {
             viewer.hunk_key = Some(HunkAction::Stage);
         }
+        steady_space(ui, hunk, "Unstage hunk");
         theme::group_line(ui);
     }
     for (label, hover, step) in [
@@ -191,7 +211,16 @@ pub fn title(ui: &mut egui::Ui, text: &str, focused: bool) {
     inside.add(egui::Label::new(RichText::new(text).color(ink)).truncate());
 }
 
-/// The tab of the file shown, with its folder after it.
+/// What Git says about a file beyond its lines, without what its status tells.
+fn notable(summary: &str) -> Vec<&str> {
+    let told = ["new file mode 100644", "deleted file mode "];
+    summary
+        .lines()
+        .filter(|line| !told.iter().any(|told| line.starts_with(told)))
+        .collect()
+}
+
+/// The tab of the file shown, with its folder and what is special after it.
 pub fn document_tab(ui: &mut egui::Ui, viewer: &Viewer, c: &Comparison, index: usize) {
     let p = theme::palette(dark(ui));
     let (fill, ink) = if viewer.vim.pane == Pane::Diff {
@@ -202,12 +231,24 @@ pub fn document_tab(ui: &mut egui::Ui, viewer: &Viewer, c: &Comparison, index: u
     let file = &c.files[index];
     let name = file.path.file_name().unwrap_or(file.path.as_os_str());
     let full_path = file.path.to_string_lossy();
-    let hover = match (c.working_tree, file.staged) {
+    // Without lines, it is shown in their place.
+    let summary = viewer
+        .cache
+        .get(&index)
+        .and_then(|result| result.as_ref().ok())
+        .filter(|prepared| !prepared.diff.rows.is_empty())
+        .and_then(|prepared| prepared.diff.summary.as_deref());
+    let mut hover = match (c.working_tree, file.staged) {
         (false, _) => full_path.to_string(),
         (true, true) => format!("{full_path}\nStaged: HEAD → index"),
         (true, false) => format!("{full_path}\nUnstaged: index → working tree"),
     };
+    if let Some(summary) = summary {
+        hover = format!("{hover}\n{summary}");
+    }
     ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+    // Most names fit, so that the folder stays in place from file to file.
+    let tab_width = TAB_WIDTH.min(ui.available_width() / 3.0);
     let row = ui
         .horizontal(|ui| {
             egui::Frame::new()
@@ -215,6 +256,7 @@ pub fn document_tab(ui: &mut egui::Ui, viewer: &Viewer, c: &Comparison, index: u
                 .inner_margin(egui::Margin::symmetric(10, 2))
                 .show(ui, |ui| {
                     ui.set_min_height(19.0);
+                    ui.set_min_width(tab_width);
                     let name = format!("Diff - {}", name.to_string_lossy());
                     ui.add(egui::Label::new(RichText::new(name).color(ink)).truncate())
                         .on_hover_text(&hover);
@@ -224,6 +266,10 @@ pub fn document_tab(ui: &mut egui::Ui, viewer: &Viewer, c: &Comparison, index: u
                 about.push(format!("{}/", parent.to_string_lossy()));
             }
             about.extend(labels::status_chip(file));
+            let notable = summary.map(notable).unwrap_or_default();
+            if !notable.is_empty() {
+                about.push(notable.join(", "));
+            }
             let about = RichText::new(about.join("   ")).color(p.on_window);
             ui.add(egui::Label::new(about).truncate())
                 .on_hover_text(hover);

@@ -2043,3 +2043,91 @@ fn the_last_folder_of_a_section_is_not_toggled_back_by_accident() {
     type_keys(&mut h, "<Enter>");
     assert_eq!(staged_paths(&h), both);
 }
+
+#[test]
+fn nothing_shifts_between_staged_and_unstaged() {
+    for size in SIZES {
+        let mut h = harness(working_tree(), size);
+        let mut places = Vec::new();
+        // The same file in both sections, then one with another name.
+        for (path, staged, about) in [
+            ("src/app/main.rs", false, "src/app/"),
+            ("src/app/main.rs", true, "src/app/"),
+            ("docs/guide.md", true, "docs/   Added"),
+        ] {
+            let viewer = &mut h.state_mut().viewer;
+            let c = viewer.comparison.clone().unwrap();
+            viewer.selected = find_exact(&c, &(path.into(), staged));
+            assert!(viewer.selected.is_some());
+            h.run_steps(3);
+            let mut left = vec![h.get_by_label(about).rect().left()];
+            for label in [
+                "↑ Previous",
+                "↓ Next",
+                "Inline",
+                "Full file",
+                "Open",
+                "Copy",
+            ] {
+                left.push(h.get_by_label(label).rect().left());
+            }
+            places.push(left);
+        }
+        assert_eq!(places[0], places[1], "{size:?}");
+        assert_eq!(places[0], places[2], "{size:?}");
+    }
+}
+
+#[test]
+fn the_code_starts_at_the_same_place_in_files_of_any_usual_length() {
+    let digits = |last: u32| {
+        let line = differ::git::DiffLine {
+            kind: differ::git::LineKind::Context,
+            old: Some(last as _),
+            new: Some(last as _),
+            text: "x".into(),
+        };
+        Prepared::new(FileDiff {
+            rows: vec![line],
+            summary: None,
+        })
+        .number_digits
+    };
+    assert_eq!(digits(7), digits(9999));
+    assert!(digits(10_000) > digits(9999), "longer numbers still fit");
+}
+
+#[test]
+fn what_git_says_about_a_file_does_not_push_the_code_down() {
+    let mut h = harness(working_tree(), SIZES[0]);
+    let mut show = |summary: Option<&str>| {
+        let viewer = &mut h.state_mut().viewer;
+        let index = viewer.selected.unwrap();
+        let mut diff = viewer.cache[&index].as_ref().unwrap().diff.clone();
+        diff.summary = summary.map(str::to_owned);
+        let prepared = Arc::new(Prepared::new(diff));
+        viewer.cache.insert(index, Ok(prepared));
+        h.run_steps(3);
+        let label = |text: &str| h.query_by_label(text).is_some();
+        let about = (
+            label("src/app/"),
+            label("src/app/   old mode 100644, new mode 100755"),
+        );
+        let image = h.render().unwrap();
+        // The code, below the tab and left of the file list.
+        let sheet: Vec<_> = image
+            .enumerate_pixels()
+            .filter(|(x, y, _)| *x < 500 && (95..495).contains(y))
+            .map(|(_, _, pixel)| pixel.0)
+            .collect();
+        (about, sheet)
+    };
+    let (about, plain) = show(None);
+    assert_eq!(about, (true, false));
+    let (about, new) = show(Some("new file mode 100644"));
+    assert_eq!(about, (true, false), "its status says so already");
+    assert!(plain == new, "the code moved");
+    let (about, mode) = show(Some("old mode 100644\nnew mode 100755"));
+    assert_eq!(about, (false, true));
+    assert!(plain == mode, "the code moved");
+}

@@ -94,7 +94,7 @@ Select a changed file in the collapsible tree. Working-tree files are grouped in
   | **Ctrl+Shift+C** | Copy the file's path |
 
   A number before a movement repeats it (**5j**, **3}**). While a text field has focus, keys type as usual, and **Ctrl+W** deletes a word. Until the diff has a cursor, **x**, **c** and **o** act on the first change in view.
-- Without wrapping, horizontal scrolling preserves long lines; the scroll range follows the widest line shown in the current layout, so short diffs have no horizontal scrollbar. The line-number gutter is sized for the file's largest line number. Tabs display as four spaces; copied file text retains tabs.
+- Without wrapping, horizontal scrolling preserves long lines; the scroll range follows the widest line shown in the current layout, so short diffs have no horizontal scrollbar. The line-number gutter is equally wide for all files of up to 9999 lines, and wider for longer ones. Tabs display as four spaces; copied file text retains tabs.
 
 Added/removed lines use both colors and `+`/`−` markers. Binary files and submodules show metadata. Untracked symlinks are listed without following their targets. Non-UTF-8 text is displayed with replacement characters. Files load in a background worker and are cached during the session; only visible rows are rendered. Extremely large files still require memory for their full diff and presentation indices.
 

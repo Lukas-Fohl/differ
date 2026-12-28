@@ -38,7 +38,8 @@ struct Prepared {
     line_widths: Vec<usize>,
     /// Lines usable as `@@ … @@ fn name` context on gap rows.
     functions: Vec<usize>,
-    /// Digits of the largest line number, to size the line-number gutter.
+    /// Digits to size the line-number gutter for: those of the largest line
+    /// number, but at least [`MIN_NUMBER_DIGITS`].
     number_digits: usize,
     /// Changed words of paired lines.
     emphasis: worddiff::Emphasis,
@@ -80,7 +81,7 @@ impl Prepared {
             .map(|r| view::display_width(&r.text))
             .collect();
         let functions = view::function_lines(&diff.rows);
-        let number_digits = view::line_number_digits(&diff.rows);
+        let number_digits = view::line_number_digits(&diff.rows).max(MIN_NUMBER_DIGITS);
         let emphasis = worddiff::emphasis(&diff.rows);
         let syntax = diff
             .rows
@@ -2649,10 +2650,11 @@ fn draw_ui(ctx: &egui::Context, viewer: &mut Viewer) {
                 return;
             }
         };
-        if let Some(summary) = &prepared.diff.summary {
-            ui.label(summary);
-        }
         if prepared.diff.rows.is_empty() {
+            // Above code, it would push it down: there it is in the tab's line.
+            if let Some(summary) = &prepared.diff.summary {
+                ui.label(summary);
+            }
             viewer.visual = None;
             return;
         }
@@ -4024,6 +4026,10 @@ fn restore_code_scroll(scroll: egui::ScrollArea, offset: Option<f32>) -> egui::S
         _ => scroll,
     }
 }
+
+/// The gutter is as wide for all files of up to 9999 lines, so that the code
+/// does not move sideways from one file to the next.
+const MIN_NUMBER_DIGITS: usize = 4;
 
 /// Width of the line-number gutter at the start of a code cell.
 fn gutter_width(cell_width: f32, inline: bool, glyph: f32, digits: usize) -> f32 {
